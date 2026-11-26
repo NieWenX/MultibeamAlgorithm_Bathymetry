@@ -1,0 +1,790 @@
+%% 多波束测深声纳全流程仿真验证 %%
+clc;clear;close all;
+
+load("C:\Users\admin\Documents\MATLAB\data_lfm_20261030_int16_0deg_offset0um_lambda0um.mat");
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%% 1. 阵列形状 (全局以接收阵列接收为坐标原点)
+Tx_pos = param.send_array_pos;
+tx_center = mean(Tx_pos, 1);
+Tx_N = size(Tx_pos,1);
+Rx_pos = param.receive_array_pos;
+Rx_normal = param.receive_array_normals;
+Rx_N = size(Rx_pos,1);
+Rx_angle = 100;
+
+figure("Name","Array");
+plot(Rx_pos(:,2),Rx_pos(:,3), 'o');
+xlabel('Y/m');
+ylabel('Z/m');
+hold off;
+
+%% 2. 海底回波仿真
+Rmax = 40;
+c = 1500;
+fc = 400e3;
+fs = 32e6;
+Tp = 1e-3;
+B = 100e3;
+K = B/Tp;
+
+% 2.1 发射信号仿真
+st = @(t) rectpuls(t-Tp/2,Tp) .* cos(2*pi*fc*t);
+
+% st = @(t) rectpuls(t-Tp/2,Tp) .* cos(2*pi*(fc-K*Tp/2)*t+pi*K*t.^2);
+
+tt = (0:1/fs:Tp-1/fs);
+figure("Name","st(t)");
+plot(tt,st(tt));
+
+figure("Name","st(f)");
+st_f = fftshift(fft(st(tt)));
+delt_f = fs/length(st(tt));
+ff = (0:delt_f:fs-delt_f)-fs/2;
+subplot(2,1,1);
+plot(ff(end/2:end),abs(st_f(end/2:end)));
+subplot(2,1,2);
+plot(ff(end/2:end),phase(st_f(end/2:end)));
+
+% 2.2 海底场景仿真
+sea_pos = scat.pos;
+sea_target_N = size(sea_pos,1);
+
+figure("Name","sea_pos");
+plot(sea_pos(:,1),sea_pos(:,2),'o');
+xlabel("X/m");ylabel("Y/m");
+
+%% 2.3 接收阵回波信号仿真 (带接收阵子开角的约束)
+sea_amp = scat.random_amp;
+sea_random_delay = scat.random_dealy;
+
+rx_vec_all = permute(sea_pos, [1 3 2]) - permute(Rx_pos, [3 1 2]);
+sea_rx_range = sqrt(sum(rx_vec_all.^2, 3));
+sea_rx_delay = sea_rx_range / c;
+
+half_angle = Rx_angle / 2;
+rx_normal_reshape = reshape(Rx_normal, 1, Rx_N, 3);
+rx_cos_all = sum(rx_vec_all .* rx_normal_reshape, 3) ./ max(sea_rx_range, eps);
+sea_rx_angle = acosd(max(-1, min(1, rx_cos_all)));
+
+sea_tx_delay = sqrt(sum((sea_pos - tx_center).^2, 2))/c;
+sea_total_delay = sea_tx_delay + sea_rx_delay;
+clear rx_vec_all rx_normal_reshape rx_cos_all sea_rx_range;
+
+% 复杂度太高，运算太慢
+st_samples = st(tt);
+sr = cell(1, Rx_N);
+for array_i = 1:Rx_N
+    target_idx = 1:min(1, size(sea_pos,1));
+    delay_all = sea_total_delay(target_idx,array_i) + sea_random_delay(target_idx);
+    gain_all = sea_amp(target_idx);
+
+    angle_active = sea_rx_angle(target_idx,array_i) <= half_angle;
+    delay_active = delay_all(angle_active);
+    gain_active = gain_all(angle_active);
+
+    sr{array_i} = @(t) echo_sample(t, delay_active, gain_active, st_samples, Tp, fs) + 0.2*randn;
+end
+
+%% 3. 回波信号处理
+fs_down = 200e3;
+down_rate = fs/fs_down;
+Nt = floor(2*Rmax/c*fs);
+Nt_down = floor(Nt/down_rate);  % 只处理完整的分组
+tr = (0:Nt-1)/fs;
+tr_down = (0:Nt_down-1) / fs_down;
+lowpass_coef = ones(1,down_rate)/down_rate;
+
+% 3.1 IQ解调，滤波降采样, 匹配滤波
+match_N = floor(Tp*fs_down)+1;
+match_filter = zeros(match_N,1);
+for k = 1:match_N
+    t_id = (k-1) * down_rate + (1:down_rate);  % 丢掉第一个点
+    iq = 2*st(tr(t_id)).*exp(-1i*2*pi*fc* tr(t_id));
+    match_filter(k) = lowpass_down(iq,lowpass_coef);
+end
+
+match_filter = conj(match_filter);
+
+sr_down = complex(zeros(Nt_down, Rx_N, 'single'));
+sr_pc = complex(zeros(Nt_down,Rx_N,'single'));
+for array_i = 1:Rx_N
+    sr_i = sr{array_i};
+    start = tic;
+    for k = 1:Nt_down
+        t_id = (k-1) * down_rate + (1:down_rate);  % 丢掉第一个点
+        % IQ解调
+        % sr_iq = 2*sr_i(tr(t_id)).*exp(-1i*2*pi*fc* tr(t_id));
+        sr_iq = 2*single(receive_sig(array_i,t_id)).*exp(-1i*2*pi*fc* tr(t_id));
+        % 滤波降采样
+        sr_down(k,array_i) = lowpass_down(sr_iq,lowpass_coef);
+        % 每路匹配滤波
+        if(k-match_N+1 >= 1)  % 需要丢掉前match_N-1个点，抵消匹配滤波的群时延
+            sr_pc(k-match_N+1,array_i) = sum(sr_down(k-match_N+1:k,array_i).*match_filter,1);
+        end
+    end
+    toc(start);
+end
+
+% figure("Name","sr");
+% plot(sr{1}(tr));
+
+figure("Name","sr_down(t)");
+plot(real(sr_down(:,1)));
+
+figure("Name","sr_pc");
+plot(abs(sr_pc(:,1)));
+
+%% 3.3 粗波束形成 (整体波门范围还是太大了，得分波束角度，每个波束角度给定一个波门范围)
+% 采用快速傅里叶变化的方法，并且不需要每个采样点都处理吧，可以进一步对脉压结果降采样
+% 按10倍降采样抽取
+pc_downrate = 10;
+sr_pc_down =  sr_pc(1:pc_downrate:end,:);
+figure("Name","sr_pc_down");
+plot(abs(sr_pc_down(:,1)));
+
+% 左，右分别波束形成，确定每个圈定角度内波门的范围
+sample_N = floor(Nt_down/pc_downrate) + 1;
+scan_angle = 200;
+beam_N = 128;
+beam_angle = linspace(-scan_angle/2,scan_angle/2,beam_N);
+delta_beam_angle = scan_angle / beam_N;
+corse_beamL = zeros(sample_N,beam_N);
+corse_beamR = zeros(sample_N,beam_N);
+corse_beamC = zeros(sample_N,beam_N);
+
+focus_r = tr_down(1:pc_downrate:end).' * c/2;    % 粗波束下、降采样下的聚焦坐标点
+focus_y = focus_r .* sin(beam_angle/180*pi);
+focus_z = -focus_r .* cos(beam_angle/180*pi);
+
+left_beams = find(beam_angle <= 0);
+left_rx = 1:floor(Rx_N/2);
+% corse_beamL = fftshift(abs(fft(sr_pc_down(:,left_rx),beam_N,2)),2);  % 直接不时延的方法，边缘波束散焦较为严重
+% 精确时延表的方法
+for beami = left_beams    % 左
+    focus_pos = [zeros(sample_N,1), focus_y(:,beami), focus_z(:,beami)];
+    tx_delay = vecnorm(focus_pos - tx_center, 2, 2)/c;
+    align_sr = complex(zeros(sample_N,numel(left_rx)));
+    for local_i = 1:numel(left_rx)
+        elementi = left_rx(local_i);
+        rx_delay = vecnorm(focus_pos - Rx_pos(elementi,:), 2, 2)/c;
+        focus_delay = tx_delay + rx_delay;
+        value = interp1(tr_down(:), sr_pc(:,elementi), focus_delay, 'linear', 0);
+        align_sr(:,local_i) = value .*exp(1i*2*pi*fc*focus_delay);
+    end
+    corse_beamL(:,beami) = abs(sum(align_sr,2));
+end
+
+right_beams = find(beam_angle >= 0);
+right_rx = floor(Rx_N/2)+1:Rx_N;
+% corse_beamR = fftshift(abs(fft(sr_pc_down(:,right_rx),beam_N,2)),2); % 直接不时延的方法，边缘波束散焦较为严重
+for beami = right_beams    % 右
+    focus_pos = [zeros(sample_N,1), focus_y(:,beami), focus_z(:,beami)];
+    tx_delay = vecnorm(focus_pos - tx_center, 2, 2)/c;
+    align_sr = complex(zeros(sample_N,numel(right_rx)));
+    for local_i = 1:numel(right_rx)
+        elementi = right_rx(local_i);
+        rx_delay = vecnorm(focus_pos - Rx_pos(elementi,:), 2, 2)/c;
+        focus_delay = tx_delay + rx_delay;
+        value = interp1(tr_down(:), sr_pc(:,elementi), focus_delay, 'linear', 0);
+        align_sr(:,local_i) = value .*exp(1i*2*pi*fc*focus_delay);
+    end
+    corse_beamR(:,beami) = abs(sum(align_sr,2));
+end
+
+% center_beams = find(beam_angle >= -20 & beam_angle <= 20);
+% for beami = center_beams    %中
+%     focus_pos = [zeros(sample_N, 1), focus_y(:,beami), focus_z(:,beami)];
+%     tx_delay = vecnorm(focus_pos - tx_center, 2, 2)/c;
+%     align_sr = complex(zeros(sample_N,Rx_N));
+%     for elementi = 1:Rx_N
+%         rx_delay = vecnorm(focus_pos - Rx_pos(elementi,:), 2, 2)/c;
+%         focus_delay = tx_delay + rx_delay;
+%         value = interp1(tr_down(:), sr_pc(:,elementi), focus_delay, 'linear', 0);
+%         align_sr(:,elementi) = value .*exp(1i*2*pi*fc*focus_delay);
+%     end
+%     corse_beamC(:,beami) = abs(sum(align_sr,2));
+% end
+
+% figure("Name","corse_beamL");
+% imagesc(corse_beamL);
+% figure("Name","corse_beamR");
+% imagesc(corse_beamR);
+% figure("Name","corse_beamC");
+% imagesc(corse_beamC);
+
+corse_beamL(:,beam_angle >= 0) = corse_beamR(:,beam_angle >= 0);
+figure("Name","corse_beam");
+imagesc(corse_beamL);
+
+%% 3.4 确定海底波门
+% 进行波束域的CFAR检测
+[range_i,beam_i] = find(corse_beamL > 3*mean(corse_beamL,2));
+
+% 距离域上进行下CFAR检测，收缩波门的范围？
+
+ 
+% 保留的能量点进行整体的统计滤波，去除异常值点
+gate_mean = mean(range_i);
+gate_std = std(range_i);
+idx_i = find(range_i>gate_mean - 2*gate_std & range_i < gate_mean + 2*gate_std);
+
+range_i = range_i(idx_i);
+beam_i = beam_i(idx_i);
+figure("name","range_gate");
+plot(beam_i,range_i,'o');
+set(gca, 'YDir', 'reverse');
+
+% 然后保留下的点，距离上聚类得到波门？可行
+cluster1 = clusterDBSCAN('MinNumPoints',3,'Epsilon',2, ...
+    'EnableDisambiguation',false);
+idx_cluster = cluster1([beam_i,range_i]);
+plot(cluster1,[beam_i,range_i],idx_cluster);
+set(gca, 'YDir', 'reverse');
+
+% 聚类结果进行二次筛选，跨波束的统计特征满足要求
+unique_labels = unique(idx_cluster(idx_cluster > 0));
+counts = histcounts(idx_cluster(idx_cluster > 0), [unique_labels; max(unique_labels)+1]);
+valid_labels = unique_labels(counts >= 100);
+cluster_data = cell(length(valid_labels), 1);
+
+for i = 1:length(valid_labels)
+    label = valid_labels(i);
+    cluster_data{i} = [beam_i(idx_cluster == label), range_i(idx_cluster == label)];
+end
+
+valid_clusters_data = {};
+for i = 1:size(cluster_data,1)
+    data = cluster_data{i};
+
+    beam_i = data(:,1);
+    range_cells = data(:,2);
+    beam_unique = unique(beam_i);
+    count = histcounts(beam_i,[beam_unique; max(beam_unique)+1]);
+    max_pts_on_single_beam = max(count);
+    max_density_ratio = max_pts_on_single_beam / size(data, 1);
+
+    if beam_angle(max(beam_i))-beam_angle(min(beam_i)) > 0 ...  % 波束角度横跨
+       && max_density_ratio < 0.5
+
+       num_beam =  length(beam_unique);
+       new_cluster = struct();
+       new_cluster.beam_angle = beam_angle(beam_unique);
+       new_cluster.range_cells = cell(num_beam, 1); 
+       new_cluster.r = zeros(num_beam, 1);
+       new_cluster.range_gate = zeros(num_beam, 2); 
+
+       for k = 1:num_beam
+           new_cluster.range_cells{k} = range_cells(beam_i == beam_unique(k));
+           % 幅度加权得到每个波束的准确底距离
+           new_cluster.r(k) = median(new_cluster.range_cells{k}); 
+           % 根据角度和距离得到波束足印，反推波门范围，开角超过180°了啊，水底平面假设不好做了呀，拟合局部法向量处理
+           new_cluster.range_gate(k,:) = minmax(new_cluster.range_cells{k}.'); 
+       end
+          valid_clusters_data{end+1} = new_cluster;
+    end
+end
+
+% 最大、最小得波门范围（原降采样前）
+range_angle = valid_clusters_data{1}.beam_angle;
+range_gate = (valid_clusters_data{1}.range_gate + [-1,1] - 1) * pc_downrate + 1;
+range_gate = max(1, min(size(sr_pc,1), range_gate));
+
+% range_gate_min = min(range_gate(:,1));
+% range_gate_max = max(range_gate(:,2));
+
+range_gate_min = 1;
+range_gate_max = 10666;
+
+% figure;
+% plot(range_angle,range_gate);
+
+%% 3.5 精波束形成
+% DAS 精确时延补偿 (全范围球面坐标系)，等角模式，先不考虑接收和发送的时延差
+sample_N_max = range_gate_max - range_gate_min + 1;
+beam_N = 1025;
+beam_angle = linspace(-scan_angle/2,scan_angle/2,beam_N);
+
+% 生成聚焦坐标
+focus_r = tr_down(range_gate_min:range_gate_max).' * c/2;
+focus_y = focus_r .* sin(beam_angle/180*pi);
+focus_z = -focus_r .* cos(beam_angle/180*pi);
+
+fine_beamL = zeros(Nt_down,beam_N);
+fine_beamR = zeros(sample_N_max,beam_N);
+fine_beamC = zeros(sample_N_max,beam_N);
+
+phase_bottom_depth = [];
+
+% 生成时延补偿表？实时计算√ 分成三块，左阵处理一块（-100~20），右阵处理一块（-20~100），全阵处理一块（-20~20）
+left_beams = find(beam_angle <= 20);
+left_rx = 1:floor(Rx_N/2);
+beam_ii = 1;
+for beami = left_beams    % 左    
+    if beam_angle(beami) < range_angle(1) - delta_beam_angle/2 || ...
+       beam_angle(beami) > range_angle(end) + delta_beam_angle/2
+       continue;
+    else
+        if beam_angle(beami) > range_angle(beam_ii) + delta_beam_angle/2
+            beam_ii = beam_ii + 1;
+        end
+
+        gate = range_gate_min:range_gate_max;
+        % gate = range_gate(beam_ii,1):range_gate(beam_ii,2);
+    end
+
+    gata_i = gate - range_gate_min + 1;
+    focus_pos = [zeros(length(gata_i),1), focus_y(gata_i,beami), focus_z(gata_i,beami)];
+    tx_delay = vecnorm(focus_pos - tx_center, 2, 2)/c;
+    align_sr_sub1 = complex(zeros(length(gata_i),1));
+    align_sr_sub2 = complex(zeros(length(gata_i),1));
+    for local_i = 1:numel(left_rx)
+        elementi = left_rx(local_i);
+        rx_delay = vecnorm(focus_pos - Rx_pos(elementi,:), 2, 2)/c;
+        focus_delay = tx_delay + rx_delay;
+
+        value = interp1(tr_down(:), sr_pc(:,elementi), focus_delay, 'linear', 0);
+        if local_i <= numel(left_rx)/2
+            align_sr_sub1 = align_sr_sub1 + value .*exp(1i*2*pi*fc*(rx_delay));  
+        end
+        if local_i >= numel(left_rx)/2 + 1
+            align_sr_sub2 = align_sr_sub2 + value .*exp(1i*2*pi*fc*(rx_delay));  
+        end
+    end
+
+    align_sr_all = sum([align_sr_sub1,align_sr_sub2],2);
+    align_sr_xcorr = align_sr_sub1.*conj(align_sr_sub2);
+
+    % 先幅度加权得到距离粗值
+    r_gate = focus_r(gata_i);
+    align_sr_power = abs(align_sr_all).^2;
+    r_estimate_val = sum(align_sr_power.*r_gate)/sum(align_sr_power);  
+
+    % 幅度估计的标准差
+    r_var_val = sum(align_sr_power .* ...
+        (r_gate - r_estimate_val).^2) / sum(align_sr_power);
+    sigma_val(beami ) = sqrt(max(r_var_val, eps));
+
+    % 拟合相位，解算过零点得候选距离，限定在粗值周围，得到精值
+    % r_angle = angle(align_sr_xcorr);
+    % p_zero = polyfit(r_gate,r_angle,2);
+    % roots_zero = roots(p_zero);
+    % roots_zero = roots_zero(abs(imag(roots_zero)) < 1e-6);
+    % [~,root_i] = min(abs(roots_zero - r_estimate_val));
+    % r_estimate_phase = [];%roots_zero(root_i);.
+    % 
+    % % 边缘波束误差大，需要有舍弃处理，定义个质量评估特征
+    r_estimate = r_estimate_val;
+    % if numel(r_estimate_phase) > 0
+    % 
+    %     % 相位拟合残差和相位斜率
+    %     phase_residual = r_angle - polyval(p_zero, r_gate);
+    %     sigma_phi = std(phase_residual);
+    % 
+    %     p_slope = polyder(p_zero);
+    %     phase_slope = abs(polyval(p_slope, r_estimate_phase));
+    % 
+    %     % 相位根对应的距离不确定度
+    %     sigma_phase = sigma_phi / max(phase_slope, eps);
+    % 
+    %     % 防止某一路权重异常大
+    %     sigma_val = max(sigma_val, median(diff(r_gate))/2);
+    %     sigma_phase = max(sigma_phase, median(diff(r_gate))/2);
+    % 
+    %     w_val = 1 / sigma_val^2;
+    %     w_phase = 1 / sigma_phase^2;
+    % 
+    %     r_estimate = ...
+    %         (w_val*r_estimate_val + w_phase*r_estimate_phase) / ...
+    %         (w_val + w_phase);
+    % end
+
+    y_bottom = r_estimate_val .* sind(beam_angle(beami));
+    z_bottom = -r_estimate_val .* cosd(beam_angle(beami));
+    % coef = polyfit(y_bottom,z_bottom,1);
+    % z_fit = polyval(coef,y_bottom);
+    % 
+    % r_model = - coef(2) ./ ...
+    %     (cosd(beam_angle(beami))+ coef(1)*sind(beam_angle(beami)));
+
+    figure(101);
+    plot(abs(align_sr_all));hold on;
+    xline()
+    phase_bottom_depth = [phase_bottom_depth;beam_angle(beami),z_bottom];
+    fine_beamL(gate,beami) = align_sr_all;
+end
+
+
+figure;
+plot(sigma_val)
+
+% right_beams = find(beam_angle >= -20);
+% right_rx = floor(Rx_N/2)+1:Rx_N;
+% % 按右阵首个精波束角度，定位起始粗波束波门
+% beam_ii = 1;
+% if ~isempty(right_beams)
+%     start_angle = beam_angle(right_beams(1));
+%     beam_ii = min(1 + nnz(start_angle > range_angle + delta_beam_angle/2), ...
+%         numel(range_angle));
+% end
+% 
+% for beami = right_beams    %右
+%     if beam_angle(beami) < range_angle(1) - delta_beam_angle/2 || ...
+%        beam_angle(beami) > range_angle(end) + delta_beam_angle/2
+%        continue;
+%     else
+%         while beam_ii < numel(range_angle) && ...
+%                 beam_angle(beami) > range_angle(beam_ii) + delta_beam_angle/2
+%             beam_ii = beam_ii + 1;
+%         end
+% 
+%         % 生成聚焦坐标
+%         gate = range_gate(beam_ii,1):range_gate(beam_ii,2);
+%         focus_r = tr_down(gate).' * c/2;
+%         focus_y = focus_r .* sin(beam_angle(beami)/180*pi);
+%         focus_z = -focus_r .* cos(beam_angle(beami)/180*pi);
+%         focus_pos = [zeros(length(focus_r),1), focus_y(:), focus_z(:)];
+%     end
+%     tx_delay = vecnorm(focus_pos - tx_center, 2, 2)/c;
+%     align_sr = complex(zeros(length(focus_r),numel(right_rx)));
+%     for local_i = 1:numel(right_rx)
+%         elementi = right_rx(local_i);
+%         rx_delay = vecnorm(focus_pos - Rx_pos(elementi,:), 2, 2)/c;
+%         focus_delay = tx_delay + rx_delay;
+%         value = interp1(tr_down(:), sr_pc(:,elementi), focus_delay, 'linear', 0);
+%         align_sr(:,local_i) = value .*exp(1i*2*pi*fc*focus_delay);      
+%     end
+%     align_sr_all = sum(align_sr,2);
+%     align_sr_sub = sum(align_sr(:,1:end-1),2);
+%     align_sr_xcorr = align_sr_all.*conj(align_sr_sub);
+%     % figure(101);
+%     % plot(abs(align_sr_xcorr));hold on;
+%     % plot(angle(align_sr_xcorr));hold off;
+%     fine_beamR(gate - range_gate_min + 1,beami) = align_sr_all;  % 波束图
+% end
+% 
+% center_beams = find(beam_angle > -20 & beam_angle < 20);
+% center_rx = 1:Rx_N;
+% beam_ii = 1;
+% if ~isempty(right_beams)
+%     start_angle = beam_angle(center_beams(1));
+%     beam_ii = min(1 + nnz(start_angle > range_angle + delta_beam_angle/2), ...
+%         numel(range_angle));
+% end
+% for beami = center_beams    %中
+%     if beam_angle(beami) < range_angle(1) - delta_beam_angle/2 || ...
+%        beam_angle(beami) > range_angle(end) + delta_beam_angle/2
+%        continue;
+%     else
+%         if beam_angle(beami) > range_angle(beam_ii) + delta_beam_angle/2
+%             beam_ii = beam_ii + 1;
+%         end
+% 
+%         % 生成聚焦坐标
+%         gate = range_gate(beam_ii,1):range_gate(beam_ii,2);
+%         focus_r = tr_down(gate).' * c/2;
+%         focus_y = focus_r .* sin(beam_angle(beami)/180*pi);
+%         focus_z = -focus_r .* cos(beam_angle(beami)/180*pi);
+%         focus_pos = [zeros(length(focus_r),1), focus_y(:), focus_z(:)];
+%     end
+%     tx_delay = vecnorm(focus_pos - tx_center, 2, 2)/c;
+%     align_sr = complex(zeros(length(focus_r),numel(center_rx)));
+%     for elementi = 1:numel(center_rx)
+%         rx_delay = vecnorm(focus_pos - Rx_pos(elementi,:), 2, 2)/c;
+%         focus_delay = tx_delay + rx_delay;
+%         value = interp1(tr_down(:), sr_pc(:,elementi), focus_delay, 'linear', 0);
+%         align_sr(:,elementi) = value .*exp(1i*2*pi*fc*focus_delay);
+%     end
+%     fine_beamC(gate - range_gate_min + 1,beami) = (sum(align_sr,2));
+% end
+
+figure("Name","fine_beamL");
+imagesc((abs(fine_beamL)));
+figure("Name","fine_beamR");
+imagesc(beam_angle,focus_r,(abs(fine_beamR)));
+figure("Name","fine_beamC");
+imagesc(beam_angle,focus_r,20*log10(abs(fine_beamC)));
+
+% fine_beam_merge = fine_beamL;
+% fine_beam_merge(:, right_beams) = fine_beamR(:, right_beams);
+% fine_beam_merge(:, center_beams) = fine_beamC(:, center_beams);
+% figure("Name","fine_beam_merge");
+% % imagesc((abs(fine_beam_merge)));
+% imagesc(20*log10(abs(fine_beam_merge)));
+
+idx = find(~isnan(phase_bottom_depth));
+phase_bottom_depth_mean = mean(phase_bottom_depth(idx));
+phase_bottom_depth_std = std(phase_bottom_depth(idx));
+phase_bottom_depth_max_diff = max(abs(phase_bottom_depth(idx) - phase_bottom_depth_mean));
+
+fprintf("phase_bottom_depth_mean = %f\n", phase_bottom_depth_mean)
+fprintf("phase_bottom_depth_std = %f\n", phase_bottom_depth_std);
+fprintf("phase_bottom_depth_max_diff = %f\n", phase_bottom_depth_max_diff);
+
+figure('Name','Phase fine bottom depth');
+plot((phase_bottom_depth(:,1)),phase_bottom_depth(:,2),'r.-');
+hold on;
+% plot(beam_angle,phase_bottom_depth_smooth,'b-','LineWidth',1.5);
+% legend('Raw phase result','Smoothed result');
+hold off;
+grid on;
+xlabel('Beam angle / deg');
+ylabel('Bottom depth / m');
+
+%% 3.6 检底
+% 先进行CFAR检测去除大量噪声，感觉还是要加一个全局的门限
+% fine_beam_merge_abs = abs(fine_beam_merge);
+% 
+% detect_beamA = fine_beam_merge_abs;
+% detect_beamA(detect_beamA < 20*mean(detect_beamA, "all")) = 0;
+% 
+% detect_beamH = fine_beam_merge_abs;
+% detect_beamH(detect_beamH < 10*mean(detect_beamH, 2)) = 0;
+% figure("Name","detect_beamH");
+% imagesc(detect_beamH);
+% 
+% detect_beamV = range_cfar(fine_beam_merge_abs, 20, 4, 1.5);
+% figure("Name","detect_beamV");
+% imagesc(detect_beamV);
+% % 
+% detect_beam = fine_beam_merge_abs;
+% detect_beam(detect_beamA <= 0) = 0;
+% detect_beam(detect_beamH <= 0) = 0;
+% detect_beam(detect_beamV <= 0) = 0;
+% % detect_beam(detect_beam > 0) = 1;
+% figure("Name","detect_beam");
+% % imagesc(detect_beam);
+% imagesc(20*log10(abs(detect_beam)));
+
+%% 波束内精确波门检测
+% 根据波束足印，计算目标对应波门宽度
+% gate_max_gap = 100;       
+% gate_min_length = 0;    % 这两个参数得随着不同波束指向来变，预计算下
+% fine_gate = cell(1,beam_N);
+% gate_mask_b = zeros(size(detect_beam));
+% for beam_i = 1:beam_N
+%     beam_signal = detect_beam(:,beam_i);
+%     gate_mask = isfinite(beam_signal) & (beam_signal > 0);
+% 
+%     zero_runs = diff([1; gate_mask; 1]);
+%     gap_start = find(zero_runs == -1);      
+%     gap_end = find(zero_runs == 1) - 1;   
+%     for gap_i = 1:numel(gap_start)
+%         gap_length = gap_end(gap_i) - gap_start(gap_i) + 1;
+%         if gap_length <= gate_max_gap && gap_start(gap_i) > 1 && ...
+%                 gap_end(gap_i) < numel(gate_mask)
+%             gate_mask(gap_start(gap_i):gap_end(gap_i)) = true;
+%         end
+%     end
+% 
+%     edge_flag = diff([0; gate_mask; 0]);
+%     gate_start = find(edge_flag == 1);
+%     gate_end = find(edge_flag == -1) - 1;
+%     gate_length = gate_end - gate_start + 1;
+% 
+%     keep = gate_length >= gate_min_length;
+%     fine_gate{beam_i} = [gate_start(keep), gate_end(keep)];
+%     gate_mask_b(:,beam_i) = gate_mask;
+% end
+% 
+% % % 精确波门内的双子阵相位测距
+% left_rx = 1:floor(Rx_N/2);
+% right_rx = floor(Rx_N/2)+1:Rx_N;
+% phase_bottom_depth = [];
+% 
+% for beam_i = 1:beam_N 
+%     gate_list = [range_gate_min,range_gate_max];%fine_gate{beam_i};
+% 
+%     if isempty(gate_list)
+%         continue;
+%     end
+% 
+%     % 左区使用左半阵，右区使用右半阵，中间重叠区使用全阵。
+%     if beam_angle(beam_i) <= 20
+%         array_idx = left_rx;
+%     elseif beam_angle(beam_i) > 20
+%         array_idx = right_rx;
+%     % else
+%     %     array_idx = 1:Rx_N;
+%     end
+% 
+%     % sub1_idx = array_idx(1:end-1);
+%     % sub2_idx = array_idx(2:end);
+%     sub1_idx = array_idx(1:end/2);
+%     sub2_idx = array_idx(end/2+1:end);
+% 
+%     focus_pos = [zeros(length(focus_r),1), focus_y(:,beami), focus_z(:,beami)];
+%     for gate_i = 1:size(gate_list,1)
+%         rows = range_gate_min:range_gate_max;
+%         valid_rows = gate_list(gate_i,1):gate_list(gate_i,2);
+% 
+%         tx_delay_local = vecnorm(focus_pos - tx_center,2,2)/c;
+%         sub1_beam = complex(zeros(numel(rows),1));
+%         sub2_beam = complex(zeros(numel(rows),1));
+% 
+%         % 子阵1处理
+%         for local_i = 1:numel(sub1_idx)
+%             elem = sub1_idx(local_i);
+%             rx_delay_local = vecnorm(focus_pos - Rx_pos(elem,:),2,2)/c;
+%             focus_delay_local = tx_delay_local + rx_delay_local;
+% 
+%             value_local = interp1(tr_down(:),sr_pc(:,elem), ...
+%                 focus_delay_local,'linear',0);
+%             sub1_beam = sub1_beam + value_local .* ...
+%                 exp(1i*2*pi*fc*focus_delay_local);
+%         end
+% 
+%         % 子阵2处理
+%         for local_i = 1:numel(sub2_idx)
+%             elem = sub2_idx(local_i);
+%             rx_delay_local = vecnorm(focus_pos - Rx_pos(elem,:),2,2)/c;
+%             focus_delay_local = tx_delay_local + rx_delay_local;
+%             value_local = interp1(tr_down(:),sr_pc(:,elem), ...
+%                 focus_delay_local,'linear',0);
+%             sub2_beam = sub2_beam + value_local .* ...
+%                 exp(1i*2*pi*fc*focus_delay_local);
+%         end
+% 
+%         xcorr_product = sub1_beam .* conj(sub2_beam);  % 用于加权估计距离
+%         xcorr_product_angle = (angle(xcorr_product));    % 用于拟合求过零点估计距离
+% 
+%         figure(101);
+%         plot(xcorr_product_angle);
+% 
+%         % 拟合相位，解算过零点得距离(要带有，相位是否有效的判断)
+%         p_zero = polyfit(tr_down(valid_rows),xcorr_product_angle(valid_rows),2);
+%         roots_zero = roots(p_zero);
+%         roots_zero = roots_zero(abs(imag(roots_zero)) < 1e-6);
+%         roots_zero = roots_zero(roots_zero >= tr_down(1) & roots_zero <= tr_down(end));
+% 
+%         range_value = c*mean(roots_zero)/2;
+%         depth_value = range_value*cosd(beam_angle(beam_i));
+% 
+%         phase_bottom_depth = [phase_bottom_depth;beam_i,depth_value];
+%     end
+% end
+
+% 输出均值和方差
+% idx = find(~isnan(phase_bottom_depth));
+% phase_bottom_depth_mean = mean(phase_bottom_depth(idx));
+% phase_bottom_depth_std = std(phase_bottom_depth(idx));
+% phase_bottom_depth_max_diff = max(abs(phase_bottom_depth(idx) - phase_bottom_depth_mean));
+% 
+% fprintf("phase_bottom_depth_mean = %f\n", phase_bottom_depth_mean)
+% fprintf("phase_bottom_depth_std = %f\n", phase_bottom_depth_std);
+% fprintf("phase_bottom_depth_max_diff = %f\n", phase_bottom_depth_max_diff);
+
+% 精确检底结果进行平滑
+% phase_bottom_depth_smooth = smooth(phase_bottom_depth,'rloess');
+% phase_bottom_depth_smooth(1:idx(1)) = NaN;
+% phase_bottom_depth_smooth(idx(end):end) = NaN;
+
+% figure('Name','Phase fine bottom depth');
+% plot(beam_angle(phase_bottom_depth(:,1)),phase_bottom_depth(:,2),'r.-');
+% hold on;
+% % plot(beam_angle,phase_bottom_depth_smooth,'b-','LineWidth',1.5);
+% % legend('Raw phase result','Smoothed result');
+% hold off;
+% grid on;
+% xlabel('Beam angle / deg');
+% ylabel('Bottom depth / m');
+
+%% 基于图像的底面检测
+% edge_result = detect_bottom_edge_image( ...
+%     detect_beam, focus_r, beam_angle);
+% 
+% figure;
+% plot(beam_angle, edge_result.depth, 'r-', 'LineWidth', 1.5);
+% grid on;
+% xlabel('Beam angle / deg');
+% ylabel('Bottom depth / m');
+
+% 在检测到的底面线得到距离上的有效信号(起始与终止)，利用相位精确求解
+% figure;
+% plot(detect_beam(:,512));
+% 
+% figure;
+% plot(angle(fine_beam_merge(:,512)));
+
+%% 自定义函数
+% 回波采样函数
+function y = echo_sample(t, delay, gain, st, Tp, fs)
+tSize = size(t);
+t = t(:);
+delay = delay(:);
+gain = gain(:);
+
+t0 = min(t);
+t1 = max(t);
+candidate = delay >= t0-Tp & delay <= t1;
+delay = delay(candidate);
+gain = gain(candidate);
+
+if isempty(delay)
+    y = zeros(tSize);
+    return;
+end
+
+tau = t - delay.';
+if isa(st, 'function_handle')
+    valid = tau >= 0 & tau <= Tp;
+    wave = st(tau);
+    wave(~valid) = 0;
+elseif isnumeric(st)
+    if nargin < 6 || isempty(fs)
+        error('Numeric st requires the sampling rate fs.');
+    end
+    st = st(:);
+    nPulse = numel(st);
+
+    % tau 转换为 st 的分数采样下标
+    q = tau * fs;
+    valid = q >= 0 & q <= nPulse-1;
+
+    wave = zeros(size(tau), 'like', st);
+    qv = q(valid);
+    i0 = floor(qv) + 1;
+    frac = qv - floor(qv);
+    i1 = min(i0 + 1, nPulse);
+    wave(valid) = (1-frac).*st(i0) + frac.*st(i1);
+else
+    error('st must be a function handle or numeric vector.');
+end
+
+y = sum(wave .* gain.', 2);
+y = reshape(y, tSize);
+end
+
+% 低通滤波函数
+function out = lowpass_down(in,coef)
+coef = coef(:);
+in = in(:);
+
+h = flipud(coef);
+out = sum(in .* h, 1);
+end
+
+% 距离滑窗CFAR检测
+function detect_beam = range_cfar(beam_data, ...
+    train_cells, guard_cells, threshold_factor)
+
+A = double(abs(beam_data));
+nRange = size(A,1);
+Ntrain = 2*train_cells;
+first_range = train_cells + guard_cells + 1;
+last_range = nRange - train_cells - guard_cells;
+
+cs = cumsum([zeros(1,size(A,2)); A], 1);
+idx = (first_range:last_range).';
+left_sum = cs(idx-guard_cells,:) - ...
+           cs(idx-guard_cells-train_cells,:);
+right_sum = cs(idx+guard_cells+train_cells+1,:) - ...
+            cs(idx+guard_cells+1,:);
+noise = (left_sum + right_sum) / Ntrain;
+threshold = threshold_factor * noise;
+
+detect_beam = zeros(size(A));
+detect_beam(idx,:) = A(idx,:) .* (A(idx,:) > threshold);
+end
+
+
+
