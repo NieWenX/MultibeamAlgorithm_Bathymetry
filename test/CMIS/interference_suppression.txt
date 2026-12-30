@@ -1,0 +1,884 @@
+%%
+clc;clear;close all;fclose all;
+
+%%
+c = 1500;
+fc = 400e3;
+B = 100e3;
+fs = 2e5;
+Tp = 100e-6;
+lambda = c / fc;
+
+%%
+nRx = 80;
+y = ((0:nRx - 1) - (nRx - 1) / 2) * lambda / 2;
+rxPos = [zeros(nRx, 1), y(:), zeros(nRx, 1)];
+txPos = [0 , 0, 0];  
+rxNormal = repmat([0, 0, -1], nRx, 1);
+horizontalOpeningDeg = 110;
+verticalOpeningDeg = 20;  % 20~30°
+
+verticalAxis = repmat([0, 0, 1], nRx, 1);
+horizontalAxis = cross(verticalAxis, rxNormal, 2);
+badAxis = vecnorm(horizontalAxis, 2, 2) < 1e-9;
+horizontalAxis(badAxis, :) = repmat([0, 1, 0], nnz(badAxis), 1);
+horizontalAxis = horizontalAxis ./ max(vecnorm(horizontalAxis, 2, 2), eps);
+verticalAxis = cross(rxNormal, horizontalAxis, 2);
+verticalAxis = verticalAxis ./ max(vecnorm(verticalAxis, 2, 2), eps);
+
+tanHHalf = tand(horizontalOpeningDeg/2);
+tanVHalf = tand(verticalOpeningDeg/2);
+
+%%
+script_dir = fileparts(mfilename('fullpath'));
+csv_file = fullfile(script_dir, ...
+    'iladata_bigpool_500usLFM-up_0db_demod10.csv');
+fid = fopen(csv_file, 'r');
+
+fgetl(fid);
+fgetl(fid);
+format_spec = '%*q%*q%*q%*q%*q%*q%*q%*q%q%*q%*q%*q%*q%*q%*q';
+raw_cell = textscan(fid, format_spec, 'Delimiter', ',', ...
+    'ReturnOnError', false);
+fclose(fid);
+
+raw_hex = lower(strtrim(string(raw_cell{1})));
+valid = ~ismissing(raw_hex) & cellfun(@(s) ...
+    ~isempty(regexp(s, '^[0-9a-f]{1,4}$', 'once')), cellstr(raw_hex));
+unsigned_data = nan(size(raw_hex));
+unsigned_data(valid) = hex2dec(raw_hex(valid));
+decimal_data = unsigned_data;
+negative = valid & unsigned_data >= 2^15;
+decimal_data(negative) = decimal_data(negative) - 2^16;
+
+sig = complex(decimal_data(1:2:end), decimal_data(2:2:end));
+sig = [sig;zeros(mod(-numel(sig), 160), 1)];
+sig = reshape(sig,160,[]).';
+
+%%
+% FPGA输出与AD通道的映射
+input_channel_order = [ ...
+    0, 1, 10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 60, 61, 70, 71, 80, 81, 90, 91, ...
+    100, 101, 110, 111, 120, 121, 130, 131, 140, 141, 150, 151, 2, 3, 12, 13, 22, ...
+    23, 32, 33, 42, 43, 52, 53, 62, 63, 72, 73, 82, 83, 92, 93, 102, 103, 112, ...
+    113, 122, 123, 132, 133, 142, 143, 152, 153, 4, 5, 14, 15, 24, 25, 34, 35, 44, ...
+    45, 54, 55, 64, 65, 74, 75, 84, 85, 94, 95, 104, 105, 114, 115, 124, 125, 134, ...
+    135, 144, 145, 154, 155, 6, 7, 16, 17, 26, 27, 36, 37, 46, 47, 56, 57, 66, 67, ...
+    76, 77, 86, 87, 96, 97, 106, 107, 116, 117, 126, 127, 136, 137, 146, 147, 156, ...
+    157, 8, 9, 18, 19, 28, 29, 38, 39, 48, 49, 58, 59, 68, 69, 78, 79, 88, 89, 98, ...
+    99, 108, 109, 118, 119, 128, 129, 138, 139, 148, 149, 158, 159] + 1;
+
+% AD通道与阵子的映射
+channel_order = [ ...
+    0, 1, 20, 21, 40, 41, 60, 61, 80, 81, 100, 101, 120, 121, 140, 141, 10, 11, ...
+    30, 31, 50, 51, 70, 71, 90, 91, 110, 111, 130, 131, 150, 151, 2, 3, 22, 23, ...
+    42, 43, 62, 63, 82, 83, 102, 103, 122, 123, 142, 143, 12, 13, 32, 33, 52, 53, ...
+    72, 73, 92, 93, 112, 113, 132, 133, 152, 153, 4, 5, 24, 25, 44, 45, 64, 65, ...
+    84, 85, 104, 105, 124, 125, 144, 145, 14, 15, 34, 35, 54, 55, 74, 75, 94, 95, ...
+    114, 115, 134, 135, 154, 155, 6, 7, 26, 27, 46, 47, 66, 67, 86, 87, 106, 107, ...
+    126, 127, 146, 147, 16, 17, 36, 37, 56, 57, 76, 77, 96, 97, 116, 117, 136, ...
+    137, 156, 157, 8, 9, 28, 29, 48, 49, 68, 69, 88, 89, 108, 109, 128, 129, 148, ...
+    149, 18, 19, 38, 39, 58, 59, 78, 79, 98, 99, 118, 119, 138, 139, 158, 159] + 1;
+
+% valid_sig(:,input_channel_order) = sig;
+valid_sig = sig(:,channel_order);
+valid_sig = valid_sig(:,1:80);
+sample_N = size(valid_sig,1);
+rxOffsets = (0:nRx - 1) * sample_N;
+
+%% 等角度波束形成
+scan_angle = 110;
+beam_N = 110;
+beam_angle = linspace(-scan_angle/2,scan_angle/2,beam_N);
+beamImage = zeros(sample_N,beam_N);
+
+focus_s = (0:sample_N-1);                   % 等间隔采样点，坐标原点绘制网格
+focus_r = focus_s.' / fs * c / 2;    
+focus_y = focus_r .* sind(beam_angle);
+focus_z = -focus_r .* cosd(beam_angle);
+
+% win     = chebwin(nRx, 40);
+win     = hann(nRx);
+% win     = ones(nRx, 1);
+
+for beami = 1:beam_N    
+    focus_pos = [zeros(sample_N,1), focus_y(:,beami), focus_z(:,beami)];
+    txDelayFocus = vecnorm(focus_pos - txPos, 2, 2) / c; % 发射时延
+    dx = focus_pos(:, 1) - transpose(rxPos(:, 1));
+    dy = focus_pos(:, 2) - transpose(rxPos(:, 2));
+    dz = focus_pos(:, 3) - transpose(rxPos(:, 3));
+    dist = sqrt(dx.^2 + dy.^2 + dz.^2);                  % 接收距离
+    invDist = 1 ./ max(dist, eps);
+
+    n = (dx .* transpose(rxNormal(:, 1)) + dy .* transpose(rxNormal(:, 2)) + ...
+        dz .* transpose(rxNormal(:, 3))) .* invDist;
+    h = (dx .* transpose(horizontalAxis(:, 1)) + dy .* transpose(horizontalAxis(:, 2)) + ...
+        dz .* transpose(horizontalAxis(:, 3))) .* invDist;
+    v = (dx .* transpose(verticalAxis(:, 1)) + dy .* transpose(verticalAxis(:, 2)) + ...
+        dz .* transpose(verticalAxis(:, 3))) .* invDist;
+    visible = n > 0 & abs(h) <= n * tanHHalf & abs(v) <= n * tanVHalf;
+
+    tau = txDelayFocus + dist / c;
+    samplePos = tau * fs;
+    sampleIdx = floor(samplePos);
+    
+    frac = samplePos - sampleIdx;
+    valid = sampleIdx >= 1 & sampleIdx < sample_N;
+    sampleIdx = min(max(sampleIdx, 1), sample_N - 1) + rxOffsets;
+    delayed = (1 - frac) .* valid_sig(sampleIdx) + frac .* valid_sig(sampleIdx + 1);
+    % delayed(~valid | ~visible) = 0;
+
+    beam = win.'* (delayed.* exp(1i * 2 * pi * fc * dist / c)).';
+    beamImage(:, beami) = (beam) / nRx;
+end
+
+% beamImage_dB = (beamImage);
+beamImage_dB = 20*log10(abs(beamImage+eps));
+beamImage_dB_raw = beamImage_dB;
+
+%% 可视化
+figure;
+h_img_bf = pcolor(focus_y, focus_z, beamImage_dB);
+shading('interp');
+axis( 'equal', 'tight');
+colormap( 'jet');colorbar;
+xlabel('横向距离 Y (m)');
+ylabel('深度 / 正向距离 Z (m)');
+
+%% 波束域上的检测
+beam_noise = mean(beamImage_dB,2);
+% beam_noise = smoothdata(beamImage_dB,2,"movmean",10);     
+
+rm_noise = beamImage_dB - beam_noise;                                
+rm_noise(rm_noise < 0) = 0;
+
+% 级联时间域检测
+% time_noise = smoothdata(rm_noise,1,"movmean",40);  % 阈值因子2 
+% rm_noise = rm_noise - time_noise;
+% rm_noise(rm_noise < 0) = 0;
+% % sigma = sqrt(mean(rm_noise.^2, 2));
+% sigma = sqrt(mean(rm_noise.^2, "all"));
+% rm_noise(rm_noise < 3*sigma) = 0;
+
+figure;
+pcolor(focus_y, focus_z, rm_noise);
+shading('interp');
+axis( 'equal', 'tight');
+colormap( 'jet');colorbar;
+xlabel('横向距离 Y (m)');
+ylabel('深度 / 正向距离 Z (m)');
+
+%% 时间域上的检测
+beamIdx = 40;
+multi_noise = [];
+
+% 1. 直接滑窗平滑
+beamImage_db_mean = smoothdata(beamImage_dB,1,"movmean",5);                
+time_noise = smoothdata((beamImage_db_mean),1,"movmean",50);  % 阈值因子2 
+multi_noise = [multi_noise,time_noise(:,beamIdx)];
+
+%2. 取上包络
+% beamImage_up = movmax(beamImage_dB, 5, 1);    
+% time_noise = smoothdata(beamImage_up, 1, 'movmean',40);       % 阈值因子0.65 
+% multi_noise = [multi_noise,time_noise(:,beamIdx)];
+
+%3. 取中值
+% beamImage_mid = movmedian(beamImage_dB, 40, 1);
+% time_noise = beamImage_mid;
+% multi_noise = [multi_noise,time_noise(:,beamIdx)];
+
+%4. TPM-高
+% time_noise = TPM(beamImage_dB,40,2,1,0);
+% multi_noise = [multi_noise,time_noise(:,beamIdx)];
+
+%5. TPM-低
+% time_noise = TPM(beamImage_dB,40,2,1,1);
+% multi_noise = [multi_noise,time_noise(:,beamIdx)];
+
+% multi_noise(:,2) - multi_noise(:,1)
+% 
+% figure;
+% plot(multi_noise(:,2) - multi_noise(:,1));
+
+rm_noise = beamImage_db_mean - time_noise;                                 
+% sigma = sqrt(mean(rm_noise.^2, 1));
+% sigma = sqrt(mean(rm_noise.^2, "all"));
+rm_noise(rm_noise < 8) = 0;
+
+% 级联波束域检测
+% rm_noise = beamImage_db_mean - time_noise;
+% beam_noise = mean(rm_noise,2);     % 只能这么级联吗？
+% rm_noise = rm_noise - beam_noise;
+% rm_noise(rm_noise < 0) = 0;
+% sigma = sqrt(mean(rm_noise.^2, "all"));
+% rm_noise(rm_noise < 3*sigma) = 0;
+
+% 可视化
+figure;
+pcolor(focus_y, focus_z, rm_noise);
+shading('interp');
+axis( 'equal', 'tight');
+colormap( 'jet');colorbar;
+xlabel('横向距离 Y (m)');
+ylabel('深度 / 正向距离 Z (m)');
+
+%% 进行干扰抑制和有效信号检测 （二维联合处理，两个维度的噪声估计取较大值）
+beamImage_db_mean = smoothdata(beamImage_dB,1,"movmean",5);                % 低通滤波
+
+% 1. 滑窗平均 
+time_noise = smoothdata((beamImage_db_mean),1,"movmean",40);               % 全波束都做的话，需要根据波束角和距离自适应窗长
+
+% 2. 上包络
+% time_noise = smoothdata(movmax((beamImage_db_mean), 5, 1), 1, 'movmedian',40); % 取上包络
+
+% 3. 中值
+% time_noise = movmedian(beamImage_dB, 40, 1);
+
+% 4. TPM-高
+% time_noise = TPM(beamImage_db_mean,40,2,1,0);
+
+% 5. TPM-低
+% time_noise = TPM(beamImage_db_mean,40,2,1,1);
+
+% beam_noise = mean(time_noise,2);              % 时间域平滑包络在波束域向上平滑得到波束域噪声估计
+beam_noise = mean(beamImage_db_mean,2);         % 原始信号哎波束域向上平滑得到波束域噪声估计
+beam_noise = repmat(beam_noise,1,beam_N);
+
+% 直接两个维度的噪声特征融合
+noise = max(beam_noise, time_noise);            % 作为当前目标点的噪声+干扰能量估计？
+rm_noise = beamImage_db_mean - noise;           % 去趋势，白化
+% rm_noise(rm_noise < 0) = 0;
+% rm_noise = 20*log10(beamImage_dB./noise);     % 线性白化，没有对数白化的效果好
+sigma = sqrt(mean(rm_noise.^2,"all"));
+rm_noise(rm_noise < 7) = 0;                     % 但是这个是信号/(噪声+干扰)，不是信号/环境噪声
+
+figure;
+pcolor(focus_y, focus_z, rm_noise);
+shading('interp');
+axis( 'equal', 'tight');
+colormap( 'jet');colorbar;
+xlabel('横向距离 Y (m)');
+ylabel('深度 / 正向距离 Z (m)');
+
+% figure;
+% t = (0:sample_N - 1) / fs;
+% plot(t,rm_noise(:, floor(beam_N/2) + 1));hold on;
+% plot(t,time_noise(:, floor(beam_N/2) + 1));
+% plot(t,beamImage_db_mean(:, floor(beam_N/2) + 1));
+% hold off;
+
+%% Adaptive sliding window under a flat-bottom assumption
+% The window grows with range and beam angle.
+dr = c / (2 * fs);                 % range increment per sample
+
+% Simulate the ULA beam pattern for a user-specified target angle.
+% The array is along y, and angle 0 deg points along -z.
+target_angle_deg = 0;              % Change this value to test another target angle.
+pattern_angle_deg = linspace(-90, 90, 361);
+
+% Scan response: w^H*a(theta), normalized to the response at target angle.
+phase_difference = 2*pi/lambda * ...
+    (y(:) * (sind(pattern_angle_deg) - sind(target_angle_deg)));
+beam_pattern = abs(win(:).' * exp(1i * phase_difference));
+beam_pattern = beam_pattern / max(beam_pattern);
+beam_pattern_dB = 20 * log10(max(beam_pattern, eps));
+
+% Locate the -3 dB crossings around the main-lobe peak.
+[~, target_idx] = min(abs(pattern_angle_deg - target_angle_deg));
+threshold_dB = -3;
+left_candidates = find(beam_pattern_dB(1:target_idx) <= threshold_dB);
+right_candidates = find(beam_pattern_dB(target_idx:end) <= threshold_dB);
+
+if isempty(left_candidates) || isempty(right_candidates)
+    error('The pattern grid does not contain both -3 dB crossings.');
+end
+
+left_idx = left_candidates(end);
+right_idx = target_idx + right_candidates(1) - 1;
+
+% Linear interpolation gives a more accurate crossing than one grid sample.
+if left_idx < target_idx
+    theta_left = interp1(beam_pattern_dB([left_idx, left_idx+1]), ...
+        pattern_angle_deg([left_idx, left_idx+1]), threshold_dB);
+else
+    theta_left = pattern_angle_deg(left_idx);
+end
+if right_idx > target_idx
+    theta_right = interp1(beam_pattern_dB([right_idx-1, right_idx]), ...
+        pattern_angle_deg([right_idx-1, right_idx]), threshold_dB);
+else
+    theta_right = pattern_angle_deg(right_idx);
+end
+
+beamwidth_deg = theta_right - theta_left;
+fprintf(['ULA target angle = %.3f deg, -3 dB crossings = [%.6f, %.6f] deg, ', ...
+    'full beamwidth = %.6f deg\n'], ...
+    target_angle_deg, theta_left, theta_right, beamwidth_deg);
+
+figure;
+plot(pattern_angle_deg, beam_pattern_dB, 'b', 'LineWidth', 1.2); hold on;
+yline(threshold_dB, 'k--');
+xline(target_angle_deg, 'r--');
+xline(theta_left, 'm--');
+xline(theta_right, 'm--');
+grid on; ylim([-60 1]);
+xlabel('Scan angle / deg'); ylabel('Normalized response / dB');
+title(sprintf('ULA beam pattern, target = %.2f deg, 3 dB width = %.3f deg', ...
+    target_angle_deg, beamwidth_deg));
+hold off;
+
+r_grid = max(focus_r(:), dr);
+theta_grid = beam_angle(:).';
+
+% Exact 3-D flat-bottom footprint for the two horizontal 3-dB edges
+% and the vertical transducer opening. The center beam at range r
+% intersects the bottom at depth H = r*cos(theta).
+theta_half = beamwidth_deg / 2;
+vertical_half_angle = verticalOpeningDeg / 2;
+H_grid = r_grid * cosd(theta_grid);
+
+% The vertical opening is an out-of-plane cone. Its z projection is
+% reduced by cos(vertical_half_angle), increasing the slant range.
+r_left_edge = H_grid ./ ...
+    (cosd(theta_grid - theta_half));
+r_right_edge = H_grid ./ ...
+    (cosd(theta_grid + theta_half));
+geom_half_extent = max(abs(r_left_edge - r_grid), ...
+    abs(r_right_edge - r_grid));
+
+geom_half_extent = max(geom_half_extent, H_grid./cosd(vertical_half_angle) - r_grid);
+
+% The pulse contributes a two-way range extent c*Tp/2.
+pulse_half_extent = c / B;
+
+% Full odd window length for every sample and every beam.
+winL = 2 * ceil((geom_half_extent) / dr) + 1;
+winL = max(winL, 5);
+winL = min(winL, 2 * floor((sample_N - 1) / 4) + 1);
+winL = 2 * floor(winL / 2) + 1;
+
+figure;
+imagesc(beam_angle, focus_r, winL);
+axis xy; colorbar; xlabel('Beam angle / deg'); ylabel('Range / m');
+title('Adaptive window length / samples');
+
+%% Adaptive moving-average trend removal.
+% winL(sample, beam) is the local odd window length calculated above.
+beamImage_db_mean = smoothdata(beamImage_dB,1,"movmean",5);                
+time_noise_adaptive = adaptive_movmean(beamImage_db_mean, winL);   % 自适应窗长的效果不行啊，这个理论窗长和实际窗长差不少，得通过实际数据反向统计自适应窗长
+rm_noise_adaptive = beamImage_db_mean - time_noise_adaptive;
+rm_noise_adaptive(rm_noise_adaptive < 8) = 0;
+
+figure;
+pcolor(focus_y, focus_z, time_noise_adaptive);
+shading('interp');
+axis( 'equal', 'tight');
+colormap( 'jet');colorbar;
+xlabel('横向距离 Y (m)');
+ylabel('深度 / 正向距离 Z (m)');
+
+% figure;
+% subplot(1,2,1);
+% pcolor(focus_y, focus_z, time_noise_adaptive);
+% shading interp; axis equal tight; colorbar;
+% xlabel('Lateral distance Y (m)'); ylabel('Depth / range Z (m)');
+% title('Adaptive moving-average trend');
+% subplot(1,2,2);
+% pcolor(focus_y, focus_z, rm_noise_adaptive);
+% shading interp; axis equal tight; colorbar;
+% xlabel('Lateral distance Y (m)'); ylabel('Depth / range Z (m)');
+% title('Trend-removed beam image');
+
+%% 干扰位置估计与抑制
+beamImage_db_mean = smoothdata(beamImage_dB, 1, 'movmean', 5);
+[~, beam_idx_each_sample] = max(beamImage_db_mean, [], 2);
+
+n_sample = numel(beam_idx_each_sample);
+trim_lo = max(1, floor(0.1 * n_sample) + 1);
+trim_hi = min(n_sample, ceil(0.9 * n_sample));
+idx_trim = sort(beam_idx_each_sample);
+idx_trim = idx_trim(trim_lo:trim_hi);
+local_beam = median(idx_trim);               
+sigma_beam = std(idx_trim);
+candidate_num = nnz(abs(idx_trim - local_beam) < max(sigma_beam, eps));
+candidate_ratio = candidate_num / numel(idx_trim);
+interference_flag = sigma_beam < 3 && candidate_ratio > 0.1;
+
+beam_idx_interference = min(max(round(local_beam), 1), beam_N);
+
+%% 直接干扰信号相消
+interference_signal = beamImage(:,beam_idx_interference);
+
+% Use neighboring beams as multiple interference references.
+ref_half_width = 2;
+ref_idx = max(1, beam_idx_interference-ref_half_width): ...
+    min(beam_N, beam_idx_interference+ref_half_width);
+ref_signal = beamImage(:, ref_idx);
+ref_signal = ref_signal - mean(ref_signal, 1);
+X = valid_sig - mean(valid_sig, 1);
+
+% Compute the maximum complex correlation for each array element.
+ref_energy = sqrt(sum(abs(ref_signal).^2, 1));
+array_energy = sqrt(sum(abs(X).^2, 1));
+correlation_matrix = (ref_signal' * X) ./ ...
+    (ref_energy.' * array_energy + eps);
+correlation_abs = max(abs(correlation_matrix), [], 1);
+
+correlation_threshold = 0.0;
+remove_mask = interference_flag & correlation_abs >= correlation_threshold;
+
+% Build a multi-tap reference with lags from -2 to +2 samples.
+lag_half = 2;
+valid_rows = (1 + lag_half):(sample_N - lag_half);
+R = zeros(numel(valid_rows), numel(ref_idx) * (2*lag_half + 1));
+col = 1;
+for lag = -lag_half:lag_half
+    shifted_ref = circshift(ref_signal, lag, 1);
+    R(:, col:(col + numel(ref_idx) - 1)) = ...
+        shifted_ref(valid_rows, :);
+    col = col + numel(ref_idx);
+end   % 补偿到阵元信号的时延差？
+
+% Use high-reference-energy samples to train the interference model.
+ref_strength = mean(abs(ref_signal), 2);
+train_mask = ref_strength(valid_rows) >= prctile(ref_strength, 0);
+R_train = R(train_mask, :);
+X_train = X(valid_rows(train_mask), :);
+
+% Regularized least-squares projection for stable cancellation.
+G = R_train' * R_train;
+lambda_c = 1e-3 * trace(G) / max(size(G, 1), 1);
+if ~isfinite(lambda_c) || lambda_c <= 0
+    lambda_c = 1e-6;
+end
+projection_coeff = (G + lambda_c * eye(size(G))) \ (R_train' * X_train);
+interference_hat = R * projection_coeff;
+cancel_gain = 1.0;                 % Try 1.1 for residuals or 0.8 for over-cancellation.
+
+valid_sig_clean = valid_sig;
+X_clean = X(valid_rows, :);
+X_clean(:, remove_mask) = X_clean(:, remove_mask) - ...
+    cancel_gain * interference_hat(:, remove_mask);
+valid_sig_clean(valid_rows, :) = X_clean + mean(valid_sig, 1);
+
+fprintf(['main beam=%d, reference beams=%s, sigma=%.3f, concentration=%.3f, ', ...
+    'flag=%d, removed elements=%d/%d, max correlation=%.3f\n'], ...
+    beam_idx_interference, mat2str(ref_idx), sigma_beam, candidate_ratio, ...
+    interference_flag, nnz(remove_mask), nRx, max(correlation_abs));
+
+beamImage_clean = zeros(sample_N, beam_N);
+for beami = 1:beam_N
+    focus_pos = [zeros(sample_N,1), focus_y(:,beami), focus_z(:,beami)];
+    txDelayFocus = vecnorm(focus_pos - txPos, 2, 2) / c;
+    dx = focus_pos(:, 1) - transpose(rxPos(:, 1));
+    dy = focus_pos(:, 2) - transpose(rxPos(:, 2));
+    dz = focus_pos(:, 3) - transpose(rxPos(:, 3));
+    dist = sqrt(dx.^2 + dy.^2 + dz.^2);
+    tau = txDelayFocus + dist / c;
+    samplePos = tau * fs;
+    sampleIdx = floor(samplePos);
+    frac = samplePos - sampleIdx;
+    valid = sampleIdx >= 1 & sampleIdx < sample_N;
+    sampleIdx = min(max(sampleIdx, 1), sample_N - 1) + rxOffsets;
+    delayed = (1 - frac) .* valid_sig_clean(sampleIdx) + ...
+        frac .* valid_sig_clean(sampleIdx + 1);
+    beam = win.' * (delayed .* exp(1i * 2 * pi * fc * dist / c)).';
+    beamImage_clean(:, beami) = beam / nRx;
+end
+beamImage_clean_dB = 20 * log10(abs(beamImage_clean) + eps);
+
+figure;
+% subplot(1,2,1);
+% pcolor(focus_y, focus_z, beamImage_dB); shading interp;
+% axis equal tight; colormap( 'jet'); colorbar; title('Original');
+% subplot(1,2,2);
+pcolor(focus_y, focus_z, beamImage_clean_dB); shading interp;
+axis equal tight;colormap( 'jet'); colorbar; title('Reference cancellation');
+
+figure;
+subplot(2,1,1);
+plot(1:nRx, correlation_abs, 'o-'); hold on;
+yline(correlation_threshold, 'r--'); grid on; hold off;
+xlabel('Element index'); ylabel('|correlation|');
+subplot(2,1,2);
+plot(real(valid_sig(:, remove_mask))); grid on;
+title('Correlated element signals before cancellation'); xlabel('Sample index'); ylabel('Real amplitude');
+
+%% 直接空域滤波波束形成
+% Each row is one array snapshot x(t) = [x_1(t), ..., x_nRx(t)].
+% Circuit interference is often low-rank in the spatial dimension.
+spatial_mode_num = 1;                % Remove the dominant spatial interference mode. 空域干扰信号
+
+X_spatial = valid_sig - mean(valid_sig, 1);
+spatial_power = abs(interference_signal).^2;
+spatial_train_mask = spatial_power >= ...
+    prctile(spatial_power, 0);
+
+R_interference = X_spatial(spatial_train_mask, :)' * ...
+    X_spatial(spatial_train_mask, :);
+R_interference = R_interference / max(nnz(spatial_train_mask), 1);   % 归一化协方差矩阵
+R_interference = (R_interference + R_interference') / 2;             % 前后向平滑保证满秩
+
+[U, eig_value] = eig(R_interference, 'vector');
+[~, eig_order] = sort(real(eig_value), 'descend');
+spatial_mode_num = min(spatial_mode_num, size(U, 2));
+U_pca = U(:, eig_order(1:spatial_mode_num));
+U_pca = U_pca ./ max(vecnorm(U_pca, 2, 1), eps);
+
+% Far-field plane-wave steering vector from the detected beam angle.
+interference_angle = beam_angle(beam_idx_interference);
+look_dir = [0, sind(interference_angle), -cosd(interference_angle)];
+relative_path = rxPos * look_dir.';
+farfield_steering = exp(1i * 2*pi*fc/c * relative_path);
+farfield_steering = farfield_steering / max(norm(farfield_steering), eps);
+
+% X rows are transposed snapshots; the row-space mode is conjugated.
+% U_interference = conj(farfield_steering);   % 还是不够SVD直接估计出的准
+U_interference = U_pca;
+
+% Project snapshots onto the orthogonal complement of the interference subspace.
+P_spatial = eye(nRx) - U_interference * U_interference';
+valid_sig_spatial = X_spatial * P_spatial + mean(valid_sig, 1);
+
+spatial_eig_ratio = real(eig_value(eig_order(1))) / ...
+    max(sum(real(eig_value)), eps);
+fprintf('spatial filter: modes=%d, dominant eigenvalue ratio=%.3f\n', ...
+    spatial_mode_num, spatial_eig_ratio);
+
+% Compare the covariance mode with the position-derived steering mode.
+pca_steering_correlation = abs(U_pca(:,1)' * U_interference);
+fprintf('PCA mode vs far-field steering correlation=%.3f\n', ...
+    pca_steering_correlation);
+
+beamImage_clean = zeros(sample_N, beam_N);
+for beami = 1:beam_N
+    focus_pos = [zeros(sample_N,1), focus_y(:,beami), focus_z(:,beami)];
+    txDelayFocus = vecnorm(focus_pos - txPos, 2, 2) / c;
+    dx = focus_pos(:, 1) - transpose(rxPos(:, 1));
+    dy = focus_pos(:, 2) - transpose(rxPos(:, 2));
+    dz = focus_pos(:, 3) - transpose(rxPos(:, 3));
+    dist = sqrt(dx.^2 + dy.^2 + dz.^2);
+    tau = txDelayFocus + dist / c;
+    samplePos = tau * fs;
+    sampleIdx = floor(samplePos);
+    frac = samplePos - sampleIdx;
+    valid = sampleIdx >= 1 & sampleIdx < sample_N;
+    sampleIdx = min(max(sampleIdx, 1), sample_N - 1) + rxOffsets;
+    delayed = (1 - frac) .* valid_sig_spatial(sampleIdx) + ...
+        frac .* valid_sig_spatial(sampleIdx + 1);
+    beam = win.' * (delayed .* exp(1i * 2 * pi * fc * dist / c)).';
+    beamImage_clean(:, beami) = beam / nRx;
+end
+beamImage_clean_dB = 20 * log10(abs(beamImage_clean) + eps);
+
+figure;
+% subplot(1,2,1);
+% pcolor(focus_y, focus_z, beamImage_dB); shading interp;
+% axis equal tight; colormap( 'jet'); colorbar; title('Original');
+% subplot(1,2,2);
+pcolor(focus_y, focus_z, beamImage_clean_dB); shading interp;
+axis equal tight;colormap( 'jet'); colorbar; title('Reference cancellation');
+
+%% Near-field range-line spatial null test
+% The detected angle is fixed, while interference extends over a range line.
+line_angle = interference_angle;
+line_idx = round(linspace(max(2, round(0.05*sample_N)), ...
+    min(sample_N, round(0.95*sample_N)), 12));
+line_range = focus_r(line_idx);
+A_line = zeros(nRx, numel(line_range));
+for k_line = 1:numel(line_range)
+    line_point = [0, line_range(k_line) * sind(line_angle), ...
+        -line_range(k_line) * cosd(line_angle)];
+    line_dist = vecnorm(rxPos - line_point, 2, 2);
+    line_a = exp(-1i * 2*pi*fc/c * (line_dist - min(line_dist))) ./ ...
+        max(line_dist, eps);
+    line_a = line_a / max(norm(line_a), eps);
+    A_line(:, k_line) = conj(line_a);
+end
+
+% Keep only a small number of spatial modes to avoid removing all array DOFs.
+[U_line, S_line, ~] = svd(A_line, 'econ');
+line_mode_num = min(3, size(U_line, 2));
+U_line = U_line(:, 1:line_mode_num);
+P_line = eye(nRx) - U_line * U_line';
+valid_sig_line = X_spatial * P_line + mean(valid_sig, 1);
+line_singular_ratio = diag(S_line(1:line_mode_num, 1:line_mode_num)) ./ ...
+    max(S_line(1,1), eps);
+
+fprintf('near-field range-line null: angle=%.2f deg, points=%d, modes=%d, singular ratios=%s\n', ...
+    line_angle, numel(line_range), line_mode_num, mat2str(line_singular_ratio.', 3));
+
+beamImage_line = zeros(sample_N, beam_N);
+for beami = 1:beam_N
+    focus_pos = [zeros(sample_N,1), focus_y(:,beami), focus_z(:,beami)];
+    txDelayFocus = vecnorm(focus_pos - txPos, 2, 2) / c;
+    dx = focus_pos(:, 1) - transpose(rxPos(:, 1));
+    dy = focus_pos(:, 2) - transpose(rxPos(:, 2));
+    dz = focus_pos(:, 3) - transpose(rxPos(:, 3));
+    dist = sqrt(dx.^2 + dy.^2 + dz.^2);
+    tau = txDelayFocus + dist / c;
+    samplePos = tau * fs;
+    sampleIdx = floor(samplePos);
+    frac = samplePos - sampleIdx;
+    valid = sampleIdx >= 1 & sampleIdx < sample_N;
+    sampleIdx = min(max(sampleIdx, 1), sample_N - 1) + rxOffsets;
+    delayed = (1 - frac) .* valid_sig_line(sampleIdx) + ...
+        frac .* valid_sig_line(sampleIdx + 1);
+    beam = win.' * (delayed .* exp(1i * 2 * pi * fc * dist / c)).';
+    beamImage_line(:, beami) = beam / nRx;
+end
+beamImage_line_dB = 20 * log10(abs(beamImage_line) + eps);
+
+figure;
+subplot(1,3,1);
+pcolor(focus_y, focus_z, beamImage_dB); shading interp;
+axis equal tight; colorbar; title('Original');
+subplot(1,3,2);
+pcolor(focus_y, focus_z, beamImage_clean_dB); shading interp;
+axis equal tight; colorbar; title('Far-field steering');
+subplot(1,3,3);
+pcolor(focus_y, focus_z, beamImage_line_dB); shading interp;
+axis equal tight; colorbar; title('Near-field range line');
+
+figure;
+subplot(2,1,1);
+plot(1:nRx, correlation_abs, 'o-'); hold on;
+yline(correlation_threshold, 'r--'); grid on; hold off;
+xlabel('Element index'); ylabel('|correlation|');
+subplot(2,1,2);
+plot(real(valid_sig(:, remove_mask))); grid on;
+title('Correlated element signals before cancellation'); xlabel('Sample index'); ylabel('Real amplitude');
+
+%%
+u1 = U(:, eig_order(1));
+u1 = u1 / norm(u1);
+
+% 主空间模式对应的时间信号
+s_pca = X_spatial * u1;
+
+% 与波束参考信号比较
+d0 = interference_signal(:);
+d0 = d0 - mean(d0);
+
+s_pca = s_pca - mean(s_pca);
+
+rho_pca_d = abs((s_pca' * d0) / ...
+    (sqrt((s_pca' * s_pca) * (d0' * d0)) + eps));
+
+fprintf('主空间成分与波束干扰参考的相关系数 = %.3f\n', rho_pca_d);
+
+%% 分波束处理 (干扰聚焦波束的周围采用时间维度的CFAR检测，其它波束采用波束维度的CFAR检测)
+%% 先验直接给定范围
+interference_angle = [-20,30];
+[~, i_min] = min(abs(beam_angle - interference_angle(1)));    
+[~, i_max] = min(abs(beam_angle - interference_angle(end)));  
+select_BeamNo = i_min:i_max;
+
+%% 主轴周围主瓣宽度确定（下降6dB吧）
+beam_profile = mean(beamImage_dB, 1);
+peak_level = beam_profile(beam_idx_interference);
+threshold_db = peak_level - 16;   % 这个阈值有没有说法，近处的波束展宽大，远处的波束展宽小，直接一个阈值可能没办法，扩展向时空的？
+
+left_idx = beam_idx_interference;
+while left_idx > 1 && ...
+        beam_profile(left_idx - 1) >= threshold_db
+    left_idx = left_idx - 1;
+end
+
+right_idx = beam_idx_interference;
+while right_idx < beam_N && ...
+        beam_profile(right_idx + 1) >= threshold_db
+    right_idx = right_idx + 1;
+end
+select_BeamNo = left_idx:right_idx;
+
+% Plot the averaged beam profile before beam_profile is reused below.
+figure('Name', 'Interference angular coverage');
+subplot(1,2,1);
+plot(beam_angle, beam_profile, 'b-', 'LineWidth', 1.2); hold on;
+plot(beam_angle(select_BeamNo), beam_profile(select_BeamNo), ...
+    'r-', 'LineWidth', 2);
+plot(beam_angle(beam_idx_interference), peak_level, 'ko', ...
+    'MarkerFaceColor', 'k');
+yline(threshold_db, 'k--', sprintf('Reference - %.1f dB', ...
+    peak_level - threshold_db));
+xline(beam_angle(left_idx), 'm--');
+xline(beam_angle(right_idx), 'm--');
+grid on; hold off;
+xlabel('Beam angle / deg'); ylabel('Mean level / dB');
+title(sprintf('Selected interval: %.2f to %.2f deg (%.2f deg)', ...
+    beam_angle(left_idx), beam_angle(right_idx), ...
+    beam_angle(right_idx) - beam_angle(left_idx)));
+
+subplot(1,2,2);
+pcolor(focus_y, focus_z, beamImage_dB); shading interp; hold on;
+plot(focus_y(:,left_idx), focus_z(:,left_idx), 'w--', 'LineWidth', 1.5);
+plot(focus_y(:,right_idx), focus_z(:,right_idx), 'w--', 'LineWidth', 1.5);
+plot(focus_y(:,beam_idx_interference), focus_z(:,beam_idx_interference), ...
+    'k-', 'LineWidth', 1);
+axis equal tight; colorbar; colormap jet; hold off;
+xlabel('Lateral distance Y / m'); ylabel('Z / m');
+title('Beam image and selected angular boundaries');
+
+%% 自动检测判定
+beamImage_db_mean = smoothdata((beamImage_dB),1,"movmean",5);  % 低通滤波
+beam_noise = mean(beamImage_db_mean, 2);
+
+rm_beam_noise = beamImage_db_mean - beam_noise;
+% sigma = sqrt(mean(rm_beam_noise.^2,2));
+rm_beam_noise(rm_beam_noise < 5) = 0;   
+
+candidate_num = sum(rm_beam_noise > 0, 1);
+select_BeamNo = find(candidate_num / sample_N  > 0.1);  
+
+%% 
+% beamImage_clean_dB   % 信噪比提高明显
+beamImage_db_mean = smoothdata((beamImage_dB),1,"movmean",5);  % 低通滤波
+
+time_noise = smoothdata((beamImage_dB),1,"movmean",20);  
+% time_noise = smoothdata(movmax(beamImage_dB, 5, 1), 1, 'movmean',20);
+% time_noise = movmedian(beamImage_dB, 20, 1);
+% time_noise = TPM(beamImage_dB,40,2,1,0);
+% time_noise = TPM(beamImage_dB,40,2,1,1);
+
+beam_noise = mean(beamImage_clean_dB, 2);
+
+% 两个维度分别处理，结果融合
+rm_beam_noise = beamImage_clean_dB - beam_noise;
+rm_time_noise = beamImage_db_mean - time_noise;     % 两个对比度的基底不一样
+
+sigma_time = std(rm_time_noise,1);
+
+rm_beam_noise(rm_beam_noise < 10) = 0;    
+rm_time_noise(rm_time_noise < 3*sigma_time) = 0;
+
+% 全波束融合
+% rm_noise  = rm_beam_noise;
+% rm_noise(rm_time_noise == 0) = 0;
+
+% 分波束融合
+rm_noise  = rm_beam_noise;
+mask = rm_time_noise(:, select_BeamNo) == 0;  
+sub = rm_beam_noise(:, select_BeamNo);
+sub(mask) = 0;
+rm_noise(:, select_BeamNo) = sub;
+
+figure;
+pcolor(focus_y, focus_z, rm_time_noise);
+shading('interp');
+axis( 'equal', 'tight');
+colormap( 'jet');colorbar;
+xlabel('横向距离 Y (m)');
+ylabel('深度 / 正向距离 Z (m)');
+
+% figure;
+% t = (0:sample_N - 1) / fs;
+% plot(t,beamImage_dB(:, floor(beam_N/2) + 1));hold on;
+% plot(t,time_noise(:, floor(beam_N/2) + 1));
+% plot(t,rm_time_noise(:, floor(beam_N/2) + 1));
+% hold off;
+
+%% 准确信噪比计算
+% noise_line = 10.^(noise ./ 20);
+% % water_noise = mean(beamImage(:,[(1:9),end-8:end]),"all");
+% water_noise = mean(beamImage(:,[(1:9),end-8:end]),2);
+% snr = (beamImage - noise_line) ./ water_noise;
+% snr(snr < 1) = 1;
+% snr = 20*log10(snr);
+% snr(rm_noise == 0) = 0;                         % Keep this comparison for later review.
+
+%% 
+function trend = adaptive_movmean(in, winL)
+%ADAPTIVE_MOVMEAN Moving average with one window length per sample and beam.
+%   in   : sample_N x beam_N input matrix.
+%   winL : scalar or sample_N x beam_N odd window lengths.
+%   trend: adaptive local mean with edge clipping and NaN omission.
+
+[R, C] = size(in);
+if isscalar(winL)
+    winL = repmat(winL, R, C);
+elseif ~isequal(size(winL), [R, C])
+    error('winL must be scalar or have the same size as in.');
+end
+
+winL = round(winL);
+winL = max(winL, 1);
+winL = min(winL, R);
+winL = winL + mod(winL + 1, 2);    % force odd lengths
+winL(winL > R) = max(1, R - mod(R + 1, 2));
+
+trend = nan(R, C, 'like', in);
+row_index = (1:R).';
+
+for col = 1:C
+    x = in(:, col);
+    valid = isfinite(x);
+    x_zero = x;
+    x_zero(~valid) = 0;
+
+    % Prefix sums make each variable-length mean O(1).
+    sum_prefix = [0; cumsum(x_zero)];
+    count_prefix = [0; cumsum(valid)];
+
+    half = floor(winL(:, col) / 2);
+    left = max(1, row_index - half);
+    right = min(R, row_index + half);
+
+    sum_local = sum_prefix(right + 1) - sum_prefix(left);
+    count_local = count_prefix(right + 1) - count_prefix(left);
+    good = count_local > 0;
+
+    out = nan(R, 1, 'like', in);
+    out(good) = sum_local(good) ./ count_local(good);
+    trend(:, col) = out;
+end
+end
+
+function [out] = TPM(in,L,n,dim,flag)
+% in: 输入数据
+% L：窗长
+% n：均值次数
+% dim : 维度
+% out: 输出趋势
+
+if dim == 2
+    in = in.';
+end
+[R, C] = size(in);
+L    = min(L, R);
+half = floor(L / 2);
+guard = max(floor(half / 2), 4);
+
+idx = [half+1:-1:2, 1:R, R-1:-1:R-half];
+in_pad = in(idx, :);
+
+% figure;
+% plot(in_pad)
+
+out = zeros(R, C);
+for i = 1:R
+    W = in_pad(i+(0:L-1), :);
+    % W = in_pad(i+ [(0:half-guard), (half+guard:L-1)], :);
+    for k = 1:n
+        m    = mean(W, 1, 'omitnan');    
+        keep = W > m;   
+        if flag == 1
+            keep = W < m;  
+        end
+        newW = W;
+        newW(~keep) = NaN;
+        W = newW;
+
+        if m <= 1
+            break;
+        end
+    end
+    out(i,:) = m;
+end
+
+if dim == 2
+    out = out.';
+end
+
+end
+
