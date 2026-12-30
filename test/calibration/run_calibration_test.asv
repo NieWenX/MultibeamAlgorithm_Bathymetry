@@ -1,0 +1,791 @@
+%% run_calibration_test.m
+% 零接收通道时延：仿真、求解和结果绘图均保留在本文件。
+% fitJointCalibration(T,Rreference,c,solver)
+% solver.initialGuess=struct('R',Rstart,'S',Sstart)：直接用给定初值，坐标单位m。
+% solver.initialGuess=[]：仅用distanceMatrixInitial生成初值；失败明确报错。
+% solver.biasRange为初值坐标系中每个变量的[下限,上限]，单位mm。
+% 真值坐标仅用于生成时延和评估，不传入坐标求解器。
+
+clear;
+close all;
+clc;
+
+if ~license('test', 'Optimization_Toolbox')
+    error('需要 MATLAB Optimization Toolbox 才能运行 lsqnonlin。');
+end
+
+% rng(20261222);
+
+%% 配置
+K = 5;
+c = 1500;
+sigmaTime = 0;%2e-4 / c;       % 仅用于生成仿真测时噪声，不参与优化权重
+% 以下固定 lambda 只用于 alternating 对照方法；默认联合优化不使用增量平滑。
+lambdaSource = 0;          % 本轮声源增量 dS 的正则化强度
+lambdaArray = 0;           % 本轮阵元增量 dR 的正则化强度
+
+calibrationMethod = "sourcePairRigidJoint"; % distanceInitJoint / splitIndependent / sourcePairRigidJoint / alternating 
+maxIter = 1000;
+rangeResidualTolerance = 1e-6; % 测距残差 RMS 验收，m；不是坐标精度保证
+stopPosition = 1e-5;
+
+armElementCount=80; M=2*armElementCount;
+fc=400e3; lamda=c/fc; spacing=lamda/2; alpha=60*pi/180;
+nearestElementRelative=[0,0.010,0];  % 最近阵元名义间距 D=10 mm
+nearestElement1=-0.5*nearestElementRelative; nearestElement2=0.5*nearestElementRelative;
+armDirection1=[-cos(alpha/2),-sin(alpha/2),0];
+armDirection2=[-cos(alpha/2), sin(alpha/2),0];
+beamHorizontalHalfAngle=deg2rad(60);  % 水平总开角120度
+beamVerticalHalfAngle=deg2rad(10);    % 垂直总开角20度
+beamNormals=zeros(M,3);
+beamNormals(1:armElementCount,:)=repmat([sin(alpha/2),-cos(alpha/2),0],armElementCount,1);
+beamNormals(armElementCount+1:end,:)=repmat([sin(alpha/2),cos(alpha/2),0],armElementCount,1);
+q=(0:armElementCount-1)'*spacing;
+Rarm1=nearestElement1+flipud(q)*armDirection1;
+Rarm2=nearestElement2+q*armDirection2;
+R0=[Rarm1;Rarm2];
+R0=R0-mean(R0,1);
+nominalArrayOrigin=mean(R0([armElementCount,armElementCount+1],:),1);
+R0=R0-nominalArrayOrigin;
+
+%% V型阵真实几何误差模型
+rng(20261229);
+internalArrayErrorMax=1e-5;      % 子阵内部单元坐标误差上限，1 mm
+gapErrorMax=1e-2;                % 最近阵元间距三维误差上限，1 cm
+includedAngleErrorMax=deg2rad(0.1); % 两子阵夹角误差上限，1度
+rollPitchErrorMax=deg2rad(0.1);    % 每个子阵 roll/pitch 误差上限，1度
+
+deltaIncludedAngle=(2*rand-1)*includedAngleErrorMax;
+alphaTrue=alpha+deltaIncludedAngle;
+armDirection1True=[-cos(alphaTrue/2),-sin(alphaTrue/2),0];
+armDirection2True=[-cos(alphaTrue/2), sin(alphaTrue/2),0];
+gapErrorDirection=randn(1,3); gapErrorDirection=gapErrorDirection/max(norm(gapErrorDirection),eps);
+gapError=gapErrorMax*gapErrorDirection;
+nearestGapTrue=nearestElementRelative+gapError;
+nearestElement1True=-0.5*nearestGapTrue;
+nearestElement2True= 0.5*nearestGapTrue;
+
+rollPitch1=(2*rand(1,2)-1)*rollPitchErrorMax;
+rollPitch2=(2*rand(1,2)-1)*rollPitchErrorMax;
+Qsub1=rotationFromVector([rollPitch1,0]);
+Qsub2=rotationFromVector([rollPitch2,0]);
+localArm1=(flipud(q)*armDirection1True)*Qsub1;
+localArm2=(q*armDirection2True)*Qsub2;
+
+% 内部误差施加到非连接阵元；连接阵元由 gapError 单独控制，避免重复计入间距误差。
+internalDirection=randn(M,3);
+internalDirection=internalDirection./max(vecnorm(internalDirection,2,2),eps);
+internalError=internalArrayErrorMax*rand(M,1).*internalDirection;
+internalError([armElementCount,armElementCount+1],:)=0;
+Rtrue=[nearestElement1True+localArm1+internalError(1:armElementCount,:); ...
+       nearestElement2True+localArm2+internalError(armElementCount+1:end,:)];
+trueArrayOrigin=mean(Rtrue([armElementCount,armElementCount+1],:),1);
+Rtrue=Rtrue-trueArrayOrigin;
+arrayErrorVector=Rtrue-R0;
+arrayErrorNorm=sqrt(sum(arrayErrorVector.^2,2));
+internalErrorNorm=sqrt(sum(internalError.^2,2));
+actualGapVector=Rtrue(armElementCount+1,:)-Rtrue(armElementCount,:);
+actualGapError=actualGapVector-nearestElementRelative;
+
+arrayGeometryFigure=figure('Color','w','Name','Nominal versus true V array','Position',[120,120,920,680]);
+plot3(R0(1:armElementCount,1),R0(1:armElementCount,2),R0(1:armElementCount,3),'k.-','DisplayName','名义子阵1'); hold on;
+plot3(R0(armElementCount+1:end,1),R0(armElementCount+1:end,2),R0(armElementCount+1:end,3),'k.-','DisplayName','名义子阵2');
+plot3(Rtrue(1:armElementCount,1),Rtrue(1:armElementCount,2),Rtrue(1:armElementCount,3),'r.-','DisplayName','真实子阵1');
+plot3(Rtrue(armElementCount+1:end,1),Rtrue(armElementCount+1:end,2),Rtrue(armElementCount+1:end,3),'b.-','DisplayName','真实子阵2');
+plot3(R0([armElementCount,armElementCount+1],1),R0([armElementCount,armElementCount+1],2),R0([armElementCount,armElementCount+1],3),'ks','MarkerFaceColor','y','DisplayName','名义最近阵元');
+plot3(Rtrue([armElementCount,armElementCount+1],1),Rtrue([armElementCount,armElementCount+1],2),Rtrue([armElementCount,armElementCount+1],3),'mo','MarkerFaceColor','m','DisplayName','真实最近阵元');
+grid on; axis equal; view(35,25);
+xlabel('X / m'); ylabel('Y / m'); zlabel('Z / m');
+title('V型阵：名义阵元与真实阵元'); legend('Location','best');
+resultFolder=fileparts(mfilename('fullpath'));
+fprintf('V阵误差：内部误差上限 %.3f mm，总几何偏差上限 %.3f mm，最近阵元间距误差 %.3f mm，夹角误差 %.3f deg。\n', ...
+    max(internalErrorNorm)*1e3,max(arrayErrorNorm)*1e3,norm(actualGapError)*1e3,rad2deg(deltaIncludedAngle));
+fprintf('子阵1 roll/pitch=[%.3f, %.3f] deg；子阵2 roll/pitch=[%.3f, %.3f] deg。\n', ...
+    rad2deg(rollPitch1(1)),rad2deg(rollPitch1(2)),rad2deg(rollPitch2(1)),rad2deg(rollPitch2(2)));
+%% 生成多个声源位置
+% 水池尺寸 2 x 1 x 1 m；保持阵列中心为坐标原点。
+% 假设阵列中心在池内坐标 [0.15,0.50,0.50] m，即靠近池长方向一端，
+% Y/Z 位于水池中心。池内坐标 = 阵列坐标 + arrayOriginInTank。
+tankSize = [2,1,1];
+arrayOriginInTank = [0.15,0.50,0.50];
+tankLower = -arrayOriginInTank;
+tankUpper = tankSize-arrayOriginInTank; tankLower=tankLower-nominalArrayOrigin; tankUpper=tankUpper-nominalArrayOrigin;
+wallMargin = 0.20; 
+
+% 唯一固定的五声源布置：近端 1 个、中段 3 个、远端 1 个。
+sourceMinForward=0.50-nominalArrayOrigin(1); sourceNominalZ=0; sourceDepthHalfRange=0.10;
+sourceDepthLevels=[0.55;0.75;1.00];
+S0=[0.55,0.00,sourceNominalZ; 0.75,-0.14,sourceNominalZ; 0.75,0.14,sourceNominalZ; 0.75,-0.24,sourceNominalZ; 1.00,0.24,sourceNominalZ]-nominalArrayOrigin;
+sourceLower=max([0.55,-0.24,-0.24]-nominalArrayOrigin,tankLower+wallMargin); sourceUpper=min([1.10,0.24,0.24]-nominalArrayOrigin,tankUpper-wallMargin);
+assert(all(sourceLower<sourceUpper),'声源范围和水池范围不相交。');
+assert(all(all(S0>=sourceLower & S0<=sourceUpper)) && all(S0(:,1)>sourceMinForward),'名义声源坐标超出布置范围或前向下限。');
+sourcePhysicalLower=tankLower+wallMargin; sourcePhysicalUpper=tankUpper-wallMargin;
+sourcePhysicalLower(3)=max(sourcePhysicalLower(3),sourceNominalZ-sourceDepthHalfRange); sourcePhysicalUpper(3)=min(sourcePhysicalUpper(3),sourceNominalZ+sourceDepthHalfRange);
+assert(sourcePhysicalLower(3)<sourcePhysicalUpper(3),'深度允许范围与池内范围不相交。');
+trueSourceError=2e-2*randn(K,3); trueSourceError(:,3)=sourcePhysicalLower(3)+rand(K,1)*(sourcePhysicalUpper(3)-sourcePhysicalLower(3))-S0(:,3);
+Strue=S0+trueSourceError;
+Strue=Strue-trueArrayOrigin;
+
+sourcePairDistanceKnown=pairwiseDistance(Strue,Strue); % 实际使用时替换为输入的准确声源两两距离
+
+%% 仿真逐阵元到达时间；实际使用时替换为匹配滤波得到的 Tmeas。
+Dtrue = pairwiseDistance(Strue, Rtrue);
+Tmeas = Dtrue / c ...
+      + sigmaTime * randn(K, M);
+
+% 不减参考阵元，保留绝对时延中的距离信息。
+% 实际数据替换 Tmeas(K,M)，单位 s，观测模型仅包含传播时间与测量噪声。
+assert(isequal(size(Tmeas), [K, M]) && all(isfinite(Tmeas(:))), ...
+    'Tmeas 必须是有限值组成的 K x M 到达时间矩阵，单位 s。');
+
+%% 旋转复制阵列模式：构造非共面 2M 阵元阵列
+if calibrationMethod=="rotatedAugmentedDistanceInit"
+    originalM=M;
+    originalR0=R0;
+    originalRtrue=Rtrue;
+    originalTmeas=Tmeas;
+
+    rotatedArrayAngle=deg2rad(15);       % 可调整的已知旋转角
+    rotatedArrayAxis=[1,0,0];            % 绕X轴旋转，使阵列产生Z向展开
+    rotatedQ=rotationFromVector(rotatedArrayAxis*rotatedArrayAngle);
+    R0Aug=[R0;R0*rotatedQ];
+    RtrueAug=[Rtrue;Rtrue*rotatedQ];
+
+    TmeasAug=pairwiseDistance(Strue,RtrueAug)/c;
+    R0=R0Aug;
+    Rtrue=RtrueAug;
+    Tmeas=TmeasAug;
+
+    M=2*originalM;
+    rotationData=struct('originalElementCount',originalM, ...
+        'originalMeasurements',originalTmeas, ...
+        'trueArray',RtrueAug,'trueSources',Strue, ...
+        'angle',rotatedArrayAngle,'axis',rotatedArrayAxis);
+end
+
+%% 初值和通用求解设置
+activeCoords = 1:3;
+solver = struct('maxIter',maxIter,'stopPosition',stopPosition, ...
+    'rangeResidualTolerance',rangeResidualTolerance, ...
+    'activeCoords',activeCoords,'verbose',true,'alignToReference',true, ...
+    'arrayAngleLimit',deg2rad(2),'arrayTranslationLimit',0.02, ...
+    'initialGuess',[], ... % 空：距离矩阵初始化；也可填struct('R',R0,'S',S0)
+    'sourcePairDistanceKnown',[], ... % KxK声源间距离，单位m；[]表示不用
+    'biasRange',[repmat([-Inf,Inf],M*numel(activeCoords),1); ...
+                 repmat([-Inf,Inf],3*K,1)]); % 增量上下限，单位mm
+% biasRange行顺序：各阵元activeCoords坐标，然后各声源XYZ坐标。
+% 边界相对实际使用的初值；自动初值时不是相对名义阵元坐标。
+% solver.initialGuess = struct('R',R0,'S',S0); % 使用给定初值时启用
+
+%% 使用全部数据校准
+fixedLambdas = [lambdaSource,lambdaArray];
+assert(all(isfinite(fixedLambdas)) && all(fixedLambdas>=0), ...
+    '固定正则化系数必须为有限非负数。');
+switch calibrationMethod
+    case "splitIndependent"
+        fprintf('两个子阵先独立估计，再固定子阵1对子阵2做刚体LS。 K=%d，M=%d。\n',K,M);
+        solver.initialGuess = struct('R',R0,'S',S0);
+        solver.biasRange(1:M*numel(activeCoords),1) = -1;
+        solver.biasRange(1:M*numel(activeCoords),2) = 1;
+        solver.biasRange(end-3*K+1:end,1) = -1000;
+        solver.biasRange(end-3*K+1:end,2) = 1000;
+        finalFit = fitSplitIndependent(Tmeas,R0,c,solver);   
+
+    case "rotatedAugmentedDistanceInit"
+        finalFit=fitRotatedAugmentedDistanceInit(Tmeas,R0,c,solver,rotationData);
+        % 后续结果评价恢复到原始M阵元。
+        R0=originalR0; Rtrue=originalRtrue; Tmeas=originalTmeas; M=originalM;
+
+    case "sourcePairRigidJoint"
+        fprintf('严格保持声源间距离的刚性声源联合优化：K=%d，M=%d。\n',K,M);
+        solver.sourcePairDistanceKnown = sourcePairDistanceKnown;
+        finalFit = fitSourcePairRigidJoint(Tmeas,R0,c,solver);
+        
+    case "distanceInitJoint"
+        fprintf('开始坐标联合优化：K=%d，M=%d，固定时延为0。\n',K,M);
+        finalFit = fitJointCalibration(Tmeas,R0,c,solver);
+
+    case "alternating"
+        fprintf('对照：零时延坐标交替优化，增量系数 %.6g / %.6g。\n',fixedLambdas);
+        finalFit=fitAlternatingCalibration(Tmeas,R0,c,solver);
+    otherwise
+        error('calibrationMethod 只能为 splitIndependent、sourcePairRigidJoint、distanceInitJoint、rotatedAugmentedDistanceInit 或 alternating。');
+end
+Rcur = finalFit.R;
+dRcal = Rcur-R0;               % 求解坐标系内的差值，不是外壳坐标系中的绝对修正
+Scur = finalFit.S;
+dScal = Scur-S0;               % 保留作求解诊断，主要结果见 Srelative
+
+historyColumns = {'arrayStep_m','sourceStep_m','residual_mm'};
+
+history = finalFit.history;
+converged = finalFit.converged;
+sourceOffset_m = sqrt(sum((Scur-S0).^2,2));
+if ~converged
+    fprintf('校准未通过验收：数值停止=%d，距离残差验收=%d，RMS=%.6g mm。\n', ...
+        finalFit.numericalConverged,finalFit.residualAccepted,finalFit.residualRms*1e3);
+end
+
+%% 最终结果：各阵列各自以第80、81阵元中点为原点
+resultFolder=fileparts(mfilename('fullpath'));
+centerIndices=[armElementCount,armElementCount+1];
+originNominal=mean(R0(centerIndices,:),1);
+originTrue=mean(Rtrue(centerIndices,:),1);
+originEstimated=mean(Rcur(centerIndices,:),1);
+R0Own=R0-originNominal;
+RtrueOwn=Rtrue-originTrue;
+RestimatedOwn=Rcur-originEstimated;
+S0Own=S0-originNominal;
+StrueOwn=Strue-originTrue;
+SestimatedOwn=Scur-originEstimated;
+
+% 用阵元几何把真实阵和估计阵旋转到名义阵坐标系；共同原点保持为名义80/81中点。
+[RtrueNominal,StrueNominal]=alignCenteredArrayToNominal(RtrueOwn,StrueOwn,R0Own);
+[RestimatedNominal,SestimatedNominal]=alignCenteredArrayToNominal(RestimatedOwn,SestimatedOwn,R0Own);
+nominalArrayError=RestimatedNominal-RtrueNominal;
+nominalArrayErrorNorm=vecnorm(nominalArrayError,2,2);
+nominalSourceError=SestimatedNominal-StrueNominal;
+nominalSourceErrorNorm=vecnorm(nominalSourceError,2,2);
+fprintf('名义阵元坐标系下，估计阵元相对真实阵元：RMS=%.6g mm，最大=%.6g mm。\n', ...
+    sqrt(mean(nominalArrayErrorNorm.^2))*1e3,max(nominalArrayErrorNorm)*1e3);
+fprintf('名义坐标系下阵元各方向 RMS=[%.6g, %.6g, %.6g] mm，最大绝对误差=[%.6g, %.6g, %.6g] mm。\n', ...
+    sqrt(mean(nominalArrayError.^2,1))*1e3,max(abs(nominalArrayError),[],1)*1e3);
+fprintf('名义声源坐标系下，估计声源相对真实声源：RMS=%.6g mm，最大=%.6g mm。\n', ...
+    sqrt(mean(nominalSourceErrorNorm.^2))*1e3,max(nominalSourceErrorNorm)*1e3);
+
+nominalFrameFigure=figure('Color','w','Name','All geometry in nominal array frame','Position',[140,140,980,720]);
+plot3(R0Own(1:armElementCount,1),R0Own(1:armElementCount,2),R0Own(1:armElementCount,3),'k.-','DisplayName','名义阵元'); hold on;
+plot3(R0Own(armElementCount+1:end,1),R0Own(armElementCount+1:end,2),R0Own(armElementCount+1:end,3),'k.-','HandleVisibility','off');
+plot3(RtrueNominal(1:armElementCount,1),RtrueNominal(1:armElementCount,2),RtrueNominal(1:armElementCount,3),'r.-','DisplayName','真实阵元（名义坐标系）');
+plot3(RtrueNominal(armElementCount+1:end,1),RtrueNominal(armElementCount+1:end,2),RtrueNominal(armElementCount+1:end,3),'r.-','HandleVisibility','off');
+plot3(RestimatedNominal(1:armElementCount,1),RestimatedNominal(1:armElementCount,2),RestimatedNominal(1:armElementCount,3),'b.-','DisplayName','估计阵元（名义坐标系）');
+plot3(RestimatedNominal(armElementCount+1:end,1),RestimatedNominal(armElementCount+1:end,2),RestimatedNominal(armElementCount+1:end,3),'b.-','HandleVisibility','off');
+% plot3(S0Own(:,1),S0Own(:,2),S0Own(:,3),'ks','MarkerSize',8,'DisplayName','名义声源');
+% plot3(StrueNominal(:,1),StrueNominal(:,2),StrueNominal(:,3),'go','MarkerSize',8,'DisplayName','真实声源（名义坐标系）');
+% plot3(SestimatedNominal(:,1),SestimatedNominal(:,2),SestimatedNominal(:,3),'m+','MarkerSize',10,'DisplayName','估计声源（名义坐标系）');
+grid on; axis equal; view(35,25);
+xlabel('X nominal / m'); ylabel('Y nominal / m'); zlabel('Z nominal / m');
+title('统一到名义阵元坐标系的阵元和声源'); legend('Location','southoutside','NumColumns',2);
+exportgraphics(nominalFrameFigure,fullfile(resultFolder,'all_geometry_in_nominal_frame.png'),'Resolution',180);
+
+%% 局部函数：联合求解、分阵求解、刚性声源求解和共用数学工具
+
+function finalFit=fitRotatedAugmentedDistanceInit(Tmeas,Rreference,c,solver,rotationData)
+% 扩展阵列已经在仿真阶段构造；求解、绘图及原阵列结果提取统一在此处理。
+% trueArray/trueSources仅用于绘图，不传入fitJointCalibration。
+M=size(Tmeas,2); originalM=rotationData.originalElementCount;
+assert(M==2*originalM && mod(originalM,2)==0, ...
+    'calibration:RotatedArraySize','Expected two poses of a two-arm array.');
+armElementCount=originalM/2;
+originalTmeas=rotationData.originalMeasurements;
+rotatedArrayAngle=rotationData.angle; rotatedArrayAxis=rotationData.axis;
+
+fprintf('旋转复制阵列距离矩阵初始化：原阵列+旋转阵列，共%d个阵元。\n',M);
+
+fitAug=fitJointCalibration(Tmeas,Rreference,c,solver);
+RaugEstimate=fitAug.R;
+% 真值和估计值均以相同的阵元配准规则表示在名义坐标系中。
+[RaugTruthPlot,~,~]=adjustRelativeToReference(rotationData.trueArray,rotationData.trueSources,Rreference);
+augmentedFigure=figure('Color','w','Name','Augmented rotated array calibration','Position',[120,120,1080,760]);
+hold on;
+for poseIndex=1:2
+    if poseIndex==1
+        poseColor=[0.85,0.20,0.15]; poseName='原姿态';
+    else
+        poseColor=[0.10,0.35,0.85]; poseName='旋转姿态';
+    end
+    for armIndex=1:2
+        drawIndices=(poseIndex-1)*originalM+(armIndex-1)*armElementCount+(1:armElementCount);
+        if armIndex==1, drawVisibility='on'; else, drawVisibility='off'; end
+        plot3(Rreference(drawIndices,1),Rreference(drawIndices,2),Rreference(drawIndices,3), ...
+            '--','Color',0.55+0.35*poseColor,'LineWidth',1, ...
+            'DisplayName',[poseName,'名义'],'HandleVisibility',drawVisibility);
+        plot3(RaugTruthPlot(drawIndices,1),RaugTruthPlot(drawIndices,2),RaugTruthPlot(drawIndices,3), ...
+            'o','Color',poseColor,'MarkerSize',5,'LineWidth',0.8, ...
+            'DisplayName',[poseName,'真实'],'HandleVisibility',drawVisibility);
+        plot3(RaugEstimate(drawIndices,1),RaugEstimate(drawIndices,2),RaugEstimate(drawIndices,3), ...
+            '+','Color',poseColor,'MarkerSize',5,'LineWidth',0.9, ...
+            'DisplayName',[poseName,'估计'],'HandleVisibility',drawVisibility);
+    end
+end
+grid on; axis equal; view(35,25); xlabel('X / m'); ylabel('Y / m'); zlabel('Z / m');
+title('三维阵列校准：名义、真实与估计阵元'); legend('Location','southoutside','NumColumns',3);
+exportgraphics(augmentedFigure,fullfile(fileparts(mfilename('fullpath')),'rotated_augmented_array_calibration.png'),'Resolution',180);
+Roriginal=RaugEstimate(1:originalM,:);
+finalFit=fitAug;
+finalFit.R=Roriginal;
+finalFit.S=fitAug.S;
+finalFit.prediction=pairwiseDistance(finalFit.S,Roriginal)/c;
+
+finalFit.initialR=fitAug.initialR(1:originalM,:);
+finalFit.Rsolver=fitAug.Rsolver(1:originalM,:);
+finalFit.Rrelative=fitAug.Rrelative(1:originalM,:);
+finalFit.augmentedFit=fitAug;
+originalRangeError=(finalFit.prediction-originalTmeas)*c;
+finalFit.residualRms=sqrt(mean(originalRangeError(:).^2));
+finalFit.residualAccepted=finalFit.residualRms<=solver.rangeResidualTolerance;
+finalFit.converged=finalFit.numericalConverged && finalFit.residualAccepted;
+finalFit.augmentedR=RaugEstimate;
+finalFit.rotatedArrayAngle=rotatedArrayAngle;
+finalFit.rotatedArrayAxis=rotatedArrayAxis;
+end
+
+function fit=fitJointCalibration(T,Rreference,c,solver)
+%FITJOINTCALIBRATION Joint zero-channel-delay geometry calibration.
+% fit=fitJointCalibration(T,Rreference,c,solver)
+%   Uses distanceMatrixInitial(T,c,activeCoords). Failure is explicit.
+% solver.initialGuess=struct('R',R0,'S',S0): caller coordinates directly.
+% solver.initialGuess=[]: distance initialization; no nominal fallback.
+% Coordinates/distances: m; T: s. solver.biasRange: increment bounds in mm.
+% Row order: each element's activeCoords, then each source's X/Y/Z.
+% Rsolver/Ssolver preserve the frame where bounds apply. R/S are optionally
+% aligned to Rreference afterward; this does not change pairwise distances.
+if nargin<4, solver=struct(); end
+solver=calibrationOptions(solver);
+[K,M]=size(T);
+assert(isnumeric(T) && isreal(T) && all(isnan(T(:)) | (isfinite(T(:)) & T(:)>0)), ...
+    'calibration:Measurements','T must contain positive arrival times or NaN.');
+assert(isscalar(c) && isfinite(c) && c>0,'calibration:SoundSpeed','c must be positive.');
+assert(isequal(size(Rreference),[M,3]) && all(isfinite(Rreference(:))), ...
+    'calibration:ReferenceSize','Rreference must be Mx3 finite coordinates.');
+mask=isfinite(T);
+assert(all(sum(mask,1)>=4) && all(sum(mask,2)>=4), ...
+    'calibration:Observations','Every element/source needs at least four observations.');
+[Rstart,Sstart,initInfo]=calibrationInitialCoordinates(T,c,solver);
+pairDistances=[];
+if isfield(solver,'sourcePairDistanceKnown')
+    pairDistances=solver.sourcePairDistanceKnown;
+    if ~isempty(pairDistances)
+        assert(isequal(size(pairDistances),[K,K]) && all(isfinite(pairDistances(:))), ...
+            'calibration:SourceDistances','sourcePairDistanceKnown must be finite KxK.');
+    end
+end
+nR=M*numel(solver.activeCoords);
+x0=zeros(nR+3*K,1);
+[lower,upper]=calibrationBounds(solver,x0);
+fun=@(x) jointRangeResidual(x,Rstart,Sstart,T,c,solver.activeCoords,mask,pairDistances);
+history=zeros(0,3); previous=x0;
+options=optimoptions('lsqnonlin','Display','off','SpecifyObjectiveGradient',true, ...
+    'MaxIterations',solver.maxIter,'MaxFunctionEvaluations',1e5, ...
+    'FunctionTolerance',1e-14,'StepTolerance',1e-12,'OptimalityTolerance',1e-10, ...
+    'OutputFcn',@recordIteration);
+[x,~,residual,exitFlag,output]=lsqnonlin(fun,x0,lower,upper,options);
+[Rsolver,Ssolver]=unpackJointCoordinates(x,Rstart,Sstart,solver.activeCoords);
+R=Rsolver; S=Ssolver;
+frame=struct('rotation',eye(3),'translation_m',zeros(1,3),'detRotation',1);
+if solver.alignToReference
+    [R,S,frame]=adjustRelativeToReference(Rsolver,Ssolver,Rreference);
+end
+fit=makeCalibrationFit(R,S,T,c,residual,exitFlag,output,solver);
+fit.method='joint';
+fit.initialization=initInfo;
+fit.initialR=Rstart; fit.initialS=Sstart;
+fit.Rsolver=Rsolver; fit.Ssolver=Ssolver;
+fit.Rrelative=Rsolver; fit.Srelative=Ssolver;
+fit.absoluteFrame=frame;
+fit.arrayIncrement=Rsolver-Rstart; fit.sourceIncrement=Ssolver-Sstart;
+fit.arrayCorrection=R-Rreference;
+fit.optimizationIncrement_mm=x;
+fit.bounds=struct('lower_mm',lower,'upper_mm',upper);
+fit.history=history;
+if solver.verbose
+    fprintf('Joint (%s): iterations=%d, range RMS=%.6g mm, accepted=%d.\n', ...
+        initInfo.mode,output.iterations,fit.residualRms*1e3,fit.converged);
+end
+
+    function stop=recordIteration(current,~,state)
+        stop=false;
+        if strcmp(state,'init') || strcmp(state,'iter')
+            [Ra,Sa]=unpackJointCoordinates(current,Rstart,Sstart,solver.activeCoords);
+            [Rb,Sb]=unpackJointCoordinates(previous,Rstart,Sstart,solver.activeCoords);
+            history(end+1,:)=[max(vecnorm(Ra-Rb,2,2)),max(vecnorm(Sa-Sb,2,2)), ...
+                sqrt(mean(fun(current).^2))];
+            previous=current;
+        end
+    end
+end
+
+function [R,S,info]=distanceMatrixInitial(T,c,activeCoords)
+    % 只由完整距离矩阵恢复内部相对坐标，不使用Rnom或Snom。
+    R=[]; S=[]; info=struct('accepted',false,'message',"未使用距离矩阵初值", ...
+        'singularValues',[],'metricEigenvalues',[],'designCondition',NaN,'rangeResidual_m',NaN, ...
+        'alignmentAllowsReflection',true);
+    [K,M]=size(T);
+    if K<4||M<10||any(~isfinite(T(:)))||any(T(:)<=0)||~isequal(activeCoords,1:3)
+        info.message="需要完整正测距、至少4个源、10个阵元和三维坐标估计"; return;
+    end
+    range2=(c*T).^2; centered=-0.5*(range2-mean(range2,1)-mean(range2,2)+mean(range2,'all'));
+    [U,D,V]=svd(centered,'econ'); singularValues=diag(D); info.singularValues=singularValues;
+    if numel(singularValues)<3||singularValues(3)<=100*eps(max(singularValues(1),1))
+        info.message="距离矩阵不足以提供数值稳定的三维分解"; return;
+    end
+    P=U(:,1:3)*sqrt(D(1:3,1:3)); Q=V(:,1:3)*sqrt(D(1:3,1:3));
+    design=[Q.^2,2*Q(:,1).*Q(:,2),2*Q(:,1).*Q(:,3),2*Q(:,2).*Q(:,3),Q,ones(M,1)];
+    columnScale=vecnorm(design); scaledDesign=design./max(columnScale,eps);
+    info.designCondition=cond(scaledDesign);
+    if rank(scaledDesign)<10, info.message="二次度量方程秩不足，无法构造三维初值"; return; end
+    coefficients=(scaledDesign\mean(range2,1)')./columnScale';
+    metric=[coefficients(1),coefficients(4),coefficients(5);coefficients(4),coefficients(2),coefficients(6);coefficients(5),coefficients(6),coefficients(3)];
+    metric=(metric+metric')/2; info.metricEigenvalues=eig(metric);
+    [A,notPositive]=chol(metric,'lower');
+    if notPositive~=0, info.message="距离矩阵恢复的度量非正定，无法构造欧氏相对坐标"; return; end
+    R=Q*A; S=P/A'+(-0.5*(A\coefficients(7:9)))';
+    candidateResidual=pairwiseDistance(S,R)-c*T; info.rangeResidual_m=sqrt(mean(candidateResidual(:).^2));
+    if ~all(isfinite([R(:);S(:)]))||~isfinite(info.rangeResidual_m), info.message="距离矩阵初值含非有限值"; R=[]; S=[]; return; end
+    info.accepted=true; info.message="仅由距离矩阵恢复内部相对坐标";
+end
+
+function fit=fitSplitIndependent(T,Rreference,c,solver)
+% Independent starts from solver.initialGuess or each subarray distance matrix.
+% No source-source distances, no handedness filter and no preliminary alignment.
+solver=calibrationOptions(solver);
+[K,M]=size(T);
+assert(mod(M,2)==0,'calibration:SplitSize','Two equal subarrays required.');
+n=M/2;
+subSolver=solver;
+if isfield(subSolver,'sourcePairDistanceKnown')
+    subSolver=rmfield(subSolver,'sourcePairDistanceKnown');
+end
+if ~isempty(solver.biasRange) && size(solver.biasRange,1)>1
+    assert(size(solver.biasRange,1)==M*numel(solver.activeCoords)+3*K, ...
+        'calibration:BiasRangeSize','Full-array biasRange has wrong row count.');
+    nc=numel(solver.activeCoords);
+    b1=solver.biasRange([1:n*nc,M*nc+(1:3*K)],:);
+    b2=solver.biasRange([n*nc+1:M*nc,M*nc+(1:3*K)],:);
+else
+    b1=solver.biasRange; b2=b1;
+end
+initial1=[]; initial2=[];
+if ~isempty(solver.initialGuess)
+    [Rstart,Sstart]=calibrationInitialCoordinates(T,c,solver);
+    initial1=struct('R',Rstart(1:n,:),'S',Sstart);
+    initial2=struct('R',Rstart(n+1:end,:),'S',Sstart);
+end
+subSolver.biasRange=b1; subSolver.initialGuess=initial1;
+fit1=fitJointCalibration(T(:,1:n),Rreference(1:n,:),c,subSolver);
+subSolver.biasRange=b2; subSolver.initialGuess=initial2;
+fit2initial=fitJointCalibration(T(:,n+1:end),Rreference(n+1:end,:),c,subSolver);
+fit2=fitSubarrayRigidAdjustment(T,fit1.R,fit2initial.R,fit1.S,c,solver, ...
+    solver.rigidAngleLimit,solver.rigidTranslationLimit);
+
+R=[fit1.R;fit2.R]; S=fit1.S;
+r=pairwiseDistance(S,R)-c*T; mask=isfinite(T);
+fit=makeCalibrationFit(R,S,T,c,r(mask)*1e3,min(fit1.exitFlag,fit2.exitFlag), ...
+    struct('iterations',fit1.output.iterations+fit2.output.iterations),solver);
+fit.subarrayFit1=fit1; fit.subarrayFit2=fit2;
+fit.subarrayFit2.initialIndependent=fit2initial;
+fit.sourceEstimate1=fit1.S; fit.sourceEstimate2=fit2initial.S;
+fit.initialR=[fit1.initialR;fit2initial.R]; fit.initialS=fit1.initialS;
+fit.initialization=struct('mode','split','subarray1',fit1.initialization, ...
+    'subarray2',fit2initial.initialization);
+fit.history=[fit1.history;fit2.history];
+fit.method='splitIndependent';
+end
+
+function fit=fitSubarrayRigidAdjustment(T,Rfixed,Rinitial,Sreference,c,solver,angleLimit,translationLimit)
+% All KxM residuals. The fixed subarray contributes constant residual entries.
+mask=isfinite(T); x0=zeros(6,1);
+limits=[repmat(angleLimit,3,1);repmat(translationLimit*1e3,3,1)];
+fun=@objective;
+options=optimoptions('lsqnonlin','Display','off','MaxIterations',solver.maxIter, ...
+    'MaxFunctionEvaluations',1e5,'FunctionTolerance',1e-14, ...
+    'StepTolerance',1e-12,'OptimalityTolerance',1e-10);
+[x,~,res,exitFlag,output]=lsqnonlin(fun,x0,-limits,limits,options);
+R=transform(x);
+allR=[Rfixed;R];
+fullFit=makeCalibrationFit(allR,Sreference,T,c,res,exitFlag,output,solver);
+fit=fullFit;
+fit.R=R; fit.prediction=pairwiseDistance(Sreference,R)/c;
+
+fit.initialR=Rinitial; fit.initialS=Sreference;
+fit.adjustmentRotationVector=x(1:3); fit.adjustmentTranslationMm=x(4:6);
+fit.fullPrediction=fullFit.prediction;
+fit.bounds=struct('lower',-limits,'upper',limits);
+    function Rnew=transform(p)
+        Rnew=Rinitial*rotationFromVector(p(1:3))+(p(4:6)*1e-3)';
+    end
+    function residual=objective(p)
+        residual=pairwiseDistance(Sreference,[Rfixed;transform(p)])-c*T;
+        residual=residual(mask)*1e3;
+    end
+end
+
+function fit=fitSourcePairRigidJoint(T,Rreference,c,solver)
+% Known source shape stays rigid. Two handedness templates are compared.
+solver=calibrationOptions(solver);
+[K,M]=size(T); mask=isfinite(T);
+pairDistances=solver.sourcePairDistanceKnown;
+assert(isnumeric(pairDistances) && isreal(pairDistances) && ...
+    isequal(size(pairDistances),[K,K]) && all(isfinite(pairDistances(:))), ...
+    'calibration:SourceDistances','sourcePairRigidJoint requires solver.sourcePairDistanceKnown: finite KxK distances in m.');
+
+shape=sourceDistanceMDS(pairDistances);
+templates=cat(3,shape,shape*diag([1,1,-1]));
+poseOpts=optimoptions('lsqnonlin','Display','off','MaxIterations',300, ...
+    'MaxFunctionEvaluations',2e4,'FunctionTolerance',1e-13,'StepTolerance',1e-12);
+
+% 多起点以名义阵列中心为基准，不依赖水池或声源布置区域。
+center=mean(Rreference,1)'*1e3;
+starts=zeros(6,7);
+starts(4:6,:)=center+[zeros(3,1),[500;0;0],[-500;0;0],[0;500;0],[0;-500;0],[0;0;200],[0;0;-200]];
+starts(1:3,2:4)=pi*eye(3);
+poseLimits=[pi;pi;pi;3000;3000;3000];
+fits=cell(2,1); scores=Inf(2,1);
+for h=1:2
+    currentShape=templates(:,:,h);
+    bestPoseCost=Inf; bestPose=zeros(6,1);
+    for j=1:size(starts,2) % 
+        [p,~,r,ef]=lsqnonlin(@poseResidual,starts(:,j),-poseLimits,poseLimits,poseOpts);
+        if ef>0 && norm(r)<bestPoseCost
+            bestPoseCost=norm(r); bestPose=p;
+        end
+    end
+    base=poseTransform(bestPose,currentShape);
+    nc=numel(solver.activeCoords); nr=M*nc;
+    x0=zeros(nr+6,1);
+    % 坐标增量边界用于阵元；刚性声源的6维姿态不能套用3K维坐标边界。
+    [coordinateLower,coordinateUpper]=calibrationBounds(solver,zeros(nr+3*K,1));
+    lower=[coordinateLower(1:nr);-poseLimits];
+    upper=[coordinateUpper(1:nr);poseLimits];
+    opts=optimoptions('lsqnonlin','Display','off','MaxIterations',solver.maxIter, ...
+        'MaxFunctionEvaluations',2e5,'FunctionTolerance',1e-14,'StepTolerance',1e-12);
+    [x,~,res,exitFlag,output]=lsqnonlin(@jointResidual,x0,lower,upper,opts);
+    [R,S]=unpack(x);
+    fits{h}=makeCalibrationFit(R,S,T,c,res,exitFlag,output,solver);
+    fits{h}.initialR=Rreference; fits{h}.initialS=base;
+    if solver.alignToReference
+        [fits{h}.R,fits{h}.S,fits{h}.absoluteFrame]=adjustRelativeToReference(R,S,Rreference);
+        fits{h}.prediction=pairwiseDistance(fits{h}.S,fits{h}.R)/c;
+    end
+    scores(h)=fits{h}.residualRms;
+end
+[~,selected]=min(scores); fit=fits{selected};
+fit.handednessScores_m=scores;
+fit.handednessCandidate=selected;
+fit.handednessScoreGap_m=abs(diff(scores));
+fit.handednessAmbiguous=abs(diff(scores))<=max(1e-9,10*solver.rangeResidualTolerance);
+fit.initialization=struct('mode','sourceDistanceMDS','selectedHandedness',selected);
+fit.method='sourcePairRigidJoint';
+if solver.verbose
+    fprintf('Rigid-source handedness RMS: %.6g / %.6g mm; selected=%d, ambiguous=%d.\n', ...
+        scores*1e3,selected,fit.handednessAmbiguous);
+end
+    function S=poseTransform(p,A)
+        S=A*rotationFromVector(p(1:3))+(p(4:6)*1e-3)';
+    end
+    function residual=poseResidual(p)
+        residual=pairwiseDistance(poseTransform(p,currentShape),Rreference)-c*T;
+        residual=residual(mask)*1e3;
+    end
+    function [R,S]=unpack(p)
+        R=Rreference;
+        R(:,solver.activeCoords)=R(:,solver.activeCoords)+reshape(p(1:nr),nc,M)'*1e-3;
+        S=poseTransform(p(nr+1:end),base);
+    end
+    function residual=jointResidual(p)
+        [R,S]=unpack(p);
+        residual=pairwiseDistance(S,R)-c*T;
+        residual=residual(mask)*1e3;
+    end
+end
+
+function fit=fitAlternatingCalibration(T,Rreference,c,solver)
+% Block-coordinate LS; shares initial coordinates and bounds with joint LS.
+solver=calibrationOptions(solver);
+[K,M]=size(T);
+[R,S,initInfo]=calibrationInitialCoordinates(T,c,solver);
+nc=numel(solver.activeCoords); nr=M*nc;
+[lb,ub]=calibrationBounds(solver,zeros(nr+3*K,1));
+Rstart=R; Sstart=S; mask=isfinite(T);
+opts=optimoptions('lsqnonlin','Display','off','MaxIterations',200, ...
+    'FunctionTolerance',1e-13,'StepTolerance',1e-12);
+history=zeros(solver.maxIter,3); exitFlag=0;
+for iteration=1:solver.maxIter
+    Rold=R; Sold=S;
+    for k=1:K
+        used=mask(k,:); rows=nr+(k-1)*3+(1:3);
+        fun=@(p) (vecnorm(R(used,:)-(Sstart(k,:)+p(:)'*1e-3),2,2)-c*T(k,used)')*1e3;
+        p=lsqnonlin(fun,(S(k,:)-Sstart(k,:))'*1e3,lb(rows),ub(rows),opts);
+        S(k,:)=Sstart(k,:)+p(:)'*1e-3;
+    end
+    for m=1:M
+        used=mask(:,m); rows=(m-1)*nc+(1:nc);
+        fun=@(p) arrayResidual(p,m,used);
+        p=lsqnonlin(fun,(R(m,solver.activeCoords)-Rstart(m,solver.activeCoords))'*1e3,lb(rows),ub(rows),opts);
+        R(m,solver.activeCoords)=Rstart(m,solver.activeCoords)+p(:)'*1e-3;
+    end
+    r=pairwiseDistance(S,R)-c*T; rmsRange=sqrt(mean(r(mask).^2));
+    history(iteration,:)=[max(vecnorm(R-Rold,2,2)),max(vecnorm(S-Sold,2,2)),rmsRange*1e3];
+    if max(history(iteration,1:2))<1e-8, exitFlag=2; break; end
+end
+fit=makeCalibrationFit(R,S,T,c,r(mask)*1e3,exitFlag,struct('iterations',iteration),solver);
+fit.initialR=Rstart; fit.initialS=Sstart;
+fit.history=history(1:iteration,:); fit.initialization=initInfo;
+fit.method='alternating';
+if solver.alignToReference
+    [fit.R,fit.S,fit.absoluteFrame]=adjustRelativeToReference(R,S,Rreference);
+    fit.prediction=pairwiseDistance(fit.S,fit.R)/c;
+end
+    function residual=arrayResidual(p,m,used)
+        point=Rstart(m,:); point(solver.activeCoords)=point(solver.activeCoords)+p(:)'*1e-3;
+        residual=(vecnorm(S(used,:)-point,2,2)-c*T(used,m))*1e3;
+    end
+end
+
+function [Rstart,Sstart,info]=calibrationInitialCoordinates(T,c,solver)
+% Resolve one initialization policy shared by joint, split and alternating LS.
+[K,M]=size(T); initialGuess=solver.initialGuess;
+if isempty(initialGuess)
+    [Rstart,Sstart,info]=distanceMatrixInitial(T,c,solver.activeCoords);
+    if ~info.accepted
+        error('calibration:DistanceInitializationFailed', ...
+            'Distance initialization failed: %s. Set solver.initialGuess.R/S explicitly.',info.message);
+    end
+    info.mode='distanceMatrix';
+else
+    assert(isstruct(initialGuess) && isscalar(initialGuess) && ...
+        isfield(initialGuess,'R') && isfield(initialGuess,'S'), ...
+        'calibration:InitialGuess','solver.initialGuess must contain R and S.');
+    Rstart=initialGuess.R; Sstart=initialGuess.S;
+    assert(isnumeric(Rstart) && isnumeric(Sstart) && ...
+        isequal(size(Rstart),[M,3]) && isequal(size(Sstart),[K,3]) && ...
+        isreal(Rstart) && isreal(Sstart) && all(isfinite([Rstart(:);Sstart(:)])), ...
+        'calibration:InitialGuessSize','solver.initialGuess.R/S must be finite Mx3/Kx3 coordinates.');
+    info=struct('accepted',true,'mode','provided','message','Caller-supplied coordinates');
+end
+end
+
+function options=calibrationOptions(options)
+% Shared numerical settings. No initial coordinates are inferred here.
+if nargin==0 || isempty(options), options=struct(); end
+defaults=struct('maxIter',1000,'rangeResidualTolerance',1e-6, ...
+    'activeCoords',1:3,'verbose',false,'alignToReference',true, ...
+    'initialGuess',[],'biasRange',[],'sourcePairDistanceKnown',[], ...
+    'rigidAngleLimit',deg2rad(2),'rigidTranslationLimit',0.02);
+names=fieldnames(defaults);
+for i=1:numel(names)
+    if ~isfield(options,names{i}), options.(names{i})=defaults.(names{i}); end
+end
+assert(isvector(options.activeCoords) && ~isempty(options.activeCoords) && ...
+    all(ismember(options.activeCoords,1:3)) && ...
+    numel(unique(options.activeCoords))==numel(options.activeCoords), ...
+    'calibration:ActiveCoords','activeCoords must contain distinct coordinate indices.');
+options.activeCoords=reshape(options.activeCoords,1,[]);
+end
+
+function [lower,upper]=calibrationBounds(options,x0)
+% Bounds are increments in mm in the INITIAL solver frame.
+lower=-Inf(size(x0)); upper=Inf(size(x0));
+if isempty(options.biasRange), return; end
+b=options.biasRange;
+assert(isnumeric(b) && isreal(b) && ismatrix(b) && size(b,2)==2 && ...
+    any(size(b,1)==[1,numel(x0)]) && ~any(isnan(b(:))), ...
+    'calibration:BiasRangeSize','biasRange must be 1x2 or numel(x0)x2 in mm.');
+if size(b,1)==1, b=repmat(b,numel(x0),1); end
+lower=double(b(:,1)); upper=double(b(:,2));
+assert(all(lower<=upper),'calibration:BiasRangeOrder','Lower bounds must not exceed upper bounds.');
+assert(all(lower<=x0 & x0<=upper),'calibration:InitialOutsideBounds', ...
+    'biasRange must contain the zero initial increment.');
+end
+
+function fit=makeCalibrationFit(R,S,T,c,residualMm,exitFlag,output,options)
+% A consistent result schema used by all calibration methods.
+mask=isfinite(T);
+prediction=pairwiseDistance(S,R)/c;
+rangeError=(prediction(mask)-T(mask))*c;
+rangeRms=sqrt(mean(rangeError.^2));
+fit=struct('R',R,'S',S,'prediction',prediction, ...
+    'residualRms',rangeRms, ...
+    'objectiveRms',sqrt(mean(residualMm.^2))*1e-3, ...
+    'numericalConverged',exitFlag>0, ...
+    'residualAccepted',rangeRms<=options.rangeResidualTolerance, ...
+    'exitFlag',exitFlag,'output',output, ...
+    'history',[0,0,rangeRms*1e3]);
+fit.converged=fit.numericalConverged && fit.residualAccepted;
+end
+
+function D=pairwiseDistance(S,R)
+    delta=reshape(S,[size(S,1),1,3])-reshape(R,[1,size(R,1),3]);
+    D=sqrt(sum(delta.^2,3));
+end
+
+function [res,J]=jointRangeResidual(x,Rnom,Snom,T,c,activeCoords,mask,sourcePairDistanceKnown)
+    [R,S]=unpackJointCoordinates(x,Rnom,Snom,activeCoords);
+    D=pairwiseDistance(S,R);
+    error=D-c*T;
+    res=error(mask)*1e3;
+    pairMask=[]; ii=[]; jj=[]; pairD=[]; pairErr=[];
+    if ~isempty(sourcePairDistanceKnown)
+        K=size(S,1); pairMask=triu(true(K),1); [ii,jj]=find(pairMask);
+        pairD=sqrt(sum((S(ii,:)-S(jj,:)).^2,2));
+        pairRef=sourcePairDistanceKnown(sub2ind([K,K],ii,jj));
+        pairErr=(pairD-pairRef)*1e3;
+        res=[res;pairErr];
+    end
+    if nargout>1
+        [sourceIndex,elementIndex]=find(mask); count=numel(sourceIndex); M=size(R,1); K=size(S,1); nCoord=numel(activeCoords); nR=M*nCoord;
+        direction=(S(sourceIndex,:)-R(elementIndex,:))./max(D(mask),eps);
+        arrayRows=repmat((1:count)',1,nCoord); sourceRows=repmat((1:count)',1,3);
+        arrayCols=(elementIndex-1)*nCoord+(1:nCoord); sourceCols=nR+(sourceIndex-1)*3+(1:3);
+        arrayValues=-direction(:,activeCoords);
+        J=sparse([arrayRows(:);sourceRows(:)],[arrayCols(:);sourceCols(:)],[arrayValues(:);direction(:)],count,nR+3*K);
+        if ~isempty(pairErr)
+            pairCount=numel(ii); pairDir=(S(ii,:)-S(jj,:))./max(pairD,eps); pairRows=repmat((1:pairCount)',1,3);
+            pairColsI=nR+(ii-1)*3+(1:3); pairColsJ=nR+(jj-1)*3+(1:3);
+            Jpair=sparse([pairRows(:);pairRows(:)],[pairColsI(:);pairColsJ(:)],[pairDir(:);-pairDir(:)],pairCount,nR+3*K);
+            J=[J;Jpair];
+        end
+    end
+end
+
+function [R,S]=unpackJointCoordinates(x,Rnom,Snom,activeCoords)
+    M=size(Rnom,1);
+    K=size(Snom,1);
+    nCoord=numel(activeCoords);
+    nR=M*nCoord;
+    R=Rnom;
+    R(:,activeCoords)=R(:,activeCoords)+reshape(x(1:nR),nCoord,M)'*1e-3;
+    S=Snom+reshape(x(nR+1:end),3,K)'*1e-3;
+end
+
+function Smds=sourceDistanceMDS(Ds)
+    K=size(Ds,1);
+    H=eye(K)-ones(K)/K;
+    B=-0.5*H*(Ds.^2)*H;
+    B=(B+B')/2;
+    [V,L]=eig(B);
+    [eigsSorted,order]=sort(diag(L),'descend');
+    assert(numel(eigsSorted)>=3 && all(eigsSorted(1:3)>0), ...
+        '声源距离不能恢复三维非退化结构。');
+    Smds=V(:,order(1:3))*diag(sqrt(eigsSorted(1:3)));
+end
+
+function Q=rotationFromVector(v)
+    a=norm(v);
+    if a<1e-14, Q=eye(3); return; end
+    k=v(:)/a;
+    K=[0,-k(3),k(2); k(3),0,-k(1); -k(2),k(1),0];
+    Q=eye(3)+sin(a)*K+(1-cos(a))*(K*K);
+end
+
+function [R,S,frame]=adjustRelativeToReference(Rsolver,Ssolver,Rreference)
+% Choose a nominal coordinate representation after fitting, preserving distances.
+mu=mean(Rsolver,1); refMean=mean(Rreference,1);
+[U,~,V]=svd((Rsolver-mu)'*(Rreference-refMean));
+Q=U*V'; t=refMean-mu*Q;
+R=Rsolver*Q+t; S=Ssolver*Q+t;
+frame=struct('rotation',Q,'translation_m',t,'detRotation',det(Q), ...
+    'referenceUsesNominalArray',true,'physicalPoseKnown',false);
+end
+
+function [Rout,Sout]=alignCenteredArrayToNominal(Rcentered,Scentered,Rnominal)
+    % Find only the rotation that maps centered array geometry to nominal geometry.
+    [U,~,V]=svd(Rcentered'*Rnominal,'econ');
+    Q=U*V';
+    if det(Q)<0
+        V(:,3)=-V(:,3);
+        Q=U*V';
+    end
+    Rout=Rcentered*Q;
+    Sout=Scentered*Q;
+end
